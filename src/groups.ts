@@ -182,7 +182,10 @@ export async function groupRoute(req:IncomingMessage,res:ServerResponse,db:Db|un
       if(answerMode!=='guide'){const command={cmdId:randomUUID(),source,answerMode,explanation,total:all.length};if(input.stream){streamEvent({type:'result',command});res.end();}else send(200,command);return true;}
       if(!selected){send(200,{done:true});return true;}
       const verbs:Record<string,string>={click:'Klik',doubleClick:'Klik dua kali',rightClick:'Klik kanan',scroll:'Scroll',dragDrop:'Drag pada',keypress:'Gunakan shortcut pada',type:'Isi dengan nilai milikmu pada'};
-      const command={cmdId:randomUUID(),source,explanation,mode:'guide',step:selected,say:`${verbs[selected.event]} ${selected.target.name || selected.target.automationId || selected.target.controlType}${selected.event==='scroll' ? ' '+(selected.direction==='up'?'ke atas':'ke bawah'):''}.`,total:all.length};if(input.stream){streamEvent({type:'result',command});res.end();}else send(200,command);return true;
+      const compactState=(st:any)=>st?{...st,elements:Array.isArray(st.elements)?st.elements.map((e:any)=>({automationId:e.automationId,role:e.role,name:e.name,enabled:e.enabled,selected:e.selected,checkedValue:e.checkedValue,expanded:e.expanded})):[]}:null;
+      const {contract:_contract,...stepForClient}=selected;
+      if(stepForClient.capture){stepForClient.capture={...stepForClient.capture,preState:compactState(stepForClient.capture.preState),postState:compactState(stepForClient.capture.postState)};}
+      const command={cmdId:randomUUID(),source,explanation,mode:'guide',step:stepForClient,say:`${verbs[selected.event]} ${selected.target.name || selected.target.automationId || selected.target.controlType}${selected.event==='scroll' ? ' '+(selected.direction==='up'?'ke atas':'ke bawah'):''}.`,total:all.length};if(input.stream){streamEvent({type:'result',command});res.end();}else send(200,command);return true;
     }
     if(req.method==='POST' && url==='/v1/ack') {
       const input=z.object({cmdId:z.string().uuid(),stepId:z.string().uuid(),resolved:z.boolean(),strategy:z.string().max(80).nullable(),interaction:z.enum(['target-clicked','gesture-completed']).optional(),outcome:z.enum(['observed','not-observed','unverifiable']).optional()}).parse(await read());
