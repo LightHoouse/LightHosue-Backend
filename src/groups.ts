@@ -8,7 +8,7 @@ import { readEvents } from './ndjson.js';
 const deviceSchema=z.object({deviceId:z.string().uuid(),localIps:z.array(z.ipv4()).max(8)}).strict();
 const text = z.string().trim().min(1).max(120);
 const target = z.object({ automationId:z.string().max(300), name:z.string().max(300), controlType:z.string().max(80) }).strict();
-const observedElement=z.object({automationId:z.string().max(300),role:z.string().max(80),name:z.string().max(300),enabled:z.boolean(),selected:z.boolean().nullable(),checkedValue:z.boolean().nullable(),expanded:z.boolean().nullable()}).strict();
+const observedElement=z.object({automationId:z.string().max(300),role:z.string().max(80),name:z.string().max(300),enabled:z.boolean(),selected:z.boolean().nullable(),checkedValue:z.boolean().nullable(),expanded:z.boolean().nullable(),boundsNorm:z.tuple([z.number().min(0).max(1),z.number().min(0).max(1),z.number().min(0).max(1),z.number().min(0).max(1)]).nullable().optional()}).strict();
 const observedState=z.object({windowTitle:z.string().max(512),visibleNames:z.array(z.string().max(300)).max(100),elements:z.array(observedElement).max(100),observedAt:z.number().finite()}).strict();
 const captureSchema=z.object({surface:z.enum(['uia','ax']),preState:observedState.nullable(),postState:observedState.nullable(),details:z.object({className:z.string().max(300),ancestors:z.array(z.object({role:z.string().max(80),name:z.string().max(300)}).strict()).max(5),supportedPatterns:z.array(z.string().max(120)).max(50),enabled:z.boolean(),bboxNorm:z.array(z.number().finite()).length(4),appVersion:z.string().max(120)}).strict(),env:z.object({os:z.string().max(300),dpi:z.number().positive().nullable(),resolution:z.array(z.number().int()).length(2),monitorCount:z.number().int().positive(),locale:z.string().max(80)}).strict()}).strict();
 const stepSchema = z.object({
@@ -17,7 +17,7 @@ const stepSchema = z.object({
   key:z.string().regex(/^(?:[A-Z0-9]|F(?:[1-9]|1[0-2])|Delete|Escape|Tab|Enter)$/).optional(),
   modifiers:z.array(z.enum(['Control','Shift','Alt','Meta','Space'])).max(5).optional(),button:z.enum(['left','right','middle']).optional(),
   scrollDelta:z.tuple([z.number().int().min(-12000).max(12000),z.number().int().min(-12000).max(12000)]).optional(),
-  motion:z.object({points:z.array(z.tuple([z.number().min(0).max(1),z.number().min(0).max(1)])).min(2).max(256).optional(),start:z.tuple([z.number().min(0).max(1),z.number().min(0).max(1)]),end:z.tuple([z.number().min(0).max(1),z.number().min(0).max(1)])}).strict().optional(),
+  motion:z.object({points:z.array(z.tuple([z.number().min(0).max(1),z.number().min(0).max(1)])).min(2).max(256).optional(),start:z.tuple([z.number().min(0).max(1),z.number().min(0).max(1)]),end:z.tuple([z.number().min(0).max(1),z.number().min(0).max(1)])}).strict().optional(), pointNorm:z.tuple([z.number().min(0).max(1),z.number().min(0).max(1)]).optional(),
   capture:captureSchema.optional(), enrichment:z.boolean().default(false),
   timestamp:z.number().finite(), direction:z.enum(['up','down']).optional(),
 }).strict().refine(s=>s.event!=='dragDrop'||!!s.motion,{message:'Drag requires relative start and end'}).refine(s=>s.event!=='scroll'||!!s.direction,{message:'Scroll requires direction'}).refine(s=>s.event!=='keypress'||!!s.key,{message:'Keypress requires key'});
@@ -66,7 +66,8 @@ function summarizeStepForAI(s:any){
     const clean=name.trim();
     if(clean&&clean.length<=100&&!preNames.has(name)&&changes.length<12)changes.push(`appeared: ${clean}`);
   }
-  return {stepId:s.stepId,seq:s.seq,event:s.event,target:s.target,process:s.window.process,windowTitle:typeof s.window.title==='string'?s.window.title.slice(0,300):'',key:s.key||null,modifiers:s.modifiers||[],activeTools:[...activeSet].slice(0,8),stateChanges:changes.slice(0,12),motionSummary:describeMotion(s.motion)};
+  const point=Array.isArray(s.pointNorm)&&s.pointNorm.length===2?`pointer at ${Math.round(s.pointNorm[0]*100)}%,${Math.round(s.pointNorm[1]*100)}%`:'';
+  return {stepId:s.stepId,seq:s.seq,event:s.event,target:s.target,process:s.window.process,windowTitle:typeof s.window.title==='string'?s.window.title.slice(0,300):'',key:s.key||null,modifiers:s.modifiers||[],activeTools:[...activeSet].slice(0,8),stateChanges:changes.slice(0,12),motionSummary:[describeMotion(s.motion),point].filter(Boolean).join('; ')};
 }
 export async function groupRoute(req:IncomingMessage,res:ServerResponse,db:Db|undefined,read:()=>Promise<unknown>):Promise<boolean> {
   const url=(req.url || '').split('?')[0]; if(!url.startsWith('/v1/')) return false;
@@ -135,7 +136,7 @@ export async function groupRoute(req:IncomingMessage,res:ServerResponse,db:Db|un
       if(req.method==='GET' && match[2]==='steps') {send(200,{steps:await steps.find({recordingId:match[1],groupId:group.groupId},{projection:{_id:0}}).sort({seq:1,timestamp:1}).toArray()});return true;}
     }
     if(req.method==='POST' && url==='/v1/guide') {
-      const input=z.object({history:z.array(z.object({role:z.enum(['user','assistant']),content:z.string().max(4000)}).strict()).max(8).default([]),currentStepId:z.string().uuid().optional(),stream:z.boolean().default(false),recordingId:z.string().uuid().optional(),question:z.string().max(1000).default(''),afterSeq:z.number().int().min(0).default(0),visibleNames:z.array(z.string().max(300)).max(100).default([]),activeProcess:z.string().max(120).default('')}).parse(await read());
+      const input=z.object({history:z.array(z.object({role:z.enum(['user','assistant']),content:z.string().max(4000)}).strict()).max(8).default([]),currentStepId:z.string().uuid().optional(),stream:z.boolean().default(false),recordingId:z.string().uuid().optional(),question:z.string().max(1000).default(''),afterSeq:z.number().int().min(0).default(0),visibleNames:z.array(z.string().max(300)).max(100).default([]),visibleElements:z.array(z.object({automationId:z.string().max(300),role:z.string().max(80),name:z.string().max(300),enabled:z.boolean(),selected:z.boolean().nullable(),checkedValue:z.boolean().nullable(),expanded:z.boolean().nullable(),boundsNorm:z.tuple([z.number().min(0).max(1),z.number().min(0).max(1),z.number().min(0).max(1),z.number().min(0).max(1)]).nullable().optional()}).strict()).max(100).default([]),activeProcess:z.string().max(120).default('')}).parse(await read());
       if(group.askEnabled===false && member.role==='student')throw new Error('403:Asisten sedang menonaktifkan bantuan untuk sesi ini.');
       const questionId=input.question.trim()?randomUUID():undefined;
       if(questionId)await db.collection('questions').insertOne({questionId,groupId:group.groupId,memberId:member.memberId,name:member.name,device:member.device||null,peerIp:member.peerIp||null,question:input.question,at:Date.now(),expiresAt:group.expiresAt});
@@ -149,7 +150,7 @@ export async function groupRoute(req:IncomingMessage,res:ServerResponse,db:Db|un
       if(input.question.trim() && process.env.LAB_AI_URL) {
         const rateKey='ai:'+member.memberId,now=Date.now();const limit=attempts.get(rateKey)||{count:0,until:now+60000};if(limit.until<now){limit.count=0;limit.until=now+60000;}limit.count++;attempts.set(rateKey,limit);if(limit.count>12)throw new Error('429:Batas 12 pertanyaan AI per menit. Tunggu sebentar.');
         let response;
-        try{response=await fetch(`${process.env.LAB_AI_URL}/guide${input.stream?'/stream':''}`,{method:'POST',headers:{'content-type':'application/json',authorization:`Bearer ${process.env.LAB_AI_TOKEN || ''}`},body:JSON.stringify({question:input.question,history:input.history,currentStepId:input.currentStepId&&all.some(s=>s.stepId===input.currentStepId)?input.currentStepId:undefined,visibleNames:input.visibleNames,activeProcess:input.activeProcess,steps:all.map(summarizeStepForAI)}),signal:AbortSignal.timeout(60000)});}catch{throw new Error('503:AI belum dapat dihubungi. Coba lagi sebentar.');}
+        try{response=await fetch(`${process.env.LAB_AI_URL}/guide${input.stream?'/stream':''}`,{method:'POST',headers:{'content-type':'application/json',authorization:`Bearer ${process.env.LAB_AI_TOKEN || ''}`},body:JSON.stringify({question:input.question,history:input.history,currentStepId:input.currentStepId&&all.some(s=>s.stepId===input.currentStepId)?input.currentStepId:undefined,visibleNames:input.visibleNames,visibleElements:input.visibleElements,activeProcess:input.activeProcess,steps:all.map(summarizeStepForAI)}),signal:AbortSignal.timeout(60000)});}catch{throw new Error('503:AI belum dapat dihubungi. Coba lagi sebentar.');}
         if(!response.ok)throw new Error('503:AI belum tersedia. Coba lagi atau gunakan Langkah berikutnya.');
         if(input.stream){
           let finished=false,selectionReceived=false;selected=undefined;
