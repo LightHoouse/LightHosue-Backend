@@ -13,7 +13,7 @@ const observedState=z.object({windowTitle:z.string().max(512),visibleNames:z.arr
 const captureSchema=z.object({surface:z.enum(['uia','ax']),preState:observedState.nullable(),postState:observedState.nullable(),details:z.object({className:z.string().max(300),ancestors:z.array(z.object({role:z.string().max(80),name:z.string().max(300)}).strict()).max(5),supportedPatterns:z.array(z.string().max(120)).max(50),enabled:z.boolean(),bboxNorm:z.array(z.number().finite()).length(4),appVersion:z.string().max(120)}).strict(),env:z.object({os:z.string().max(300),dpi:z.number().positive().nullable(),resolution:z.array(z.number().int()).length(2),monitorCount:z.number().int().positive(),locale:z.string().max(80)}).strict()}).strict();
 const stepSchema = z.object({
   eventId:z.string().uuid(), event:z.enum(['click','doubleClick','rightClick','scroll','type','dragDrop','keypress']),
-  target, window:z.object({process:text,title:z.string().max(300)}).strict(),
+  target, window:z.object({process:text,title:z.string().max(300),url:z.string().max(500).nullable().optional()}).strict(),
   key:z.string().regex(/^(?:[A-Z0-9]|F(?:[1-9]|1[0-2])|Delete|Escape|Tab|Enter)$/).optional(),
   modifiers:z.array(z.enum(['Control','Shift','Alt','Meta','Space'])).max(5).optional(),button:z.enum(['left','right','middle']).optional(),
   scrollDelta:z.tuple([z.number().int().min(-12000).max(12000),z.number().int().min(-12000).max(12000)]).optional(),
@@ -133,7 +133,17 @@ export async function groupRoute(req:IncomingMessage,res:ServerResponse,db:Db|un
         const document={...step,contract:recordContract(step,member.memberId,previous?.stepId||null)};
         try{await steps.insertOne(document);if(previous)await steps.updateOne({stepId:previous.stepId},{$set:{'contract.nextStepId':step.stepId}});}catch(error){const duplicate=await steps.findOne({recordingId:match[1],eventId:input.eventId});if(duplicate){send(200,{stepId:duplicate.stepId});return true;}throw error;}send(201,{stepId:step.stepId});return true;
       }
-      if(req.method==='GET' && match[2]==='steps') {send(200,{steps:await steps.find({recordingId:match[1],groupId:group.groupId},{projection:{_id:0}}).sort({seq:1,timestamp:1}).toArray()});return true;}
+      if(req.method==='GET' && match[2]==='steps') {
+        const compact=(req.url||'').includes('compact=1');
+        const rows=await steps.find({recordingId:match[1],groupId:group.groupId},{projection:compact?{_id:0,contract:0}:{_id:0}}).sort({seq:1,timestamp:1}).toArray();
+        if(compact){
+          const stripState=(st:any)=>st?{...st,elements:Array.isArray(st.elements)?st.elements.map((e:any)=>({automationId:e.automationId,role:e.role,name:e.name,enabled:e.enabled,selected:e.selected,checkedValue:e.checkedValue,expanded:e.expanded})):[]}:null;
+          send(200,{steps:rows.map((r:any)=>r.capture?{...r,capture:{...r.capture,preState:stripState(r.capture.preState),postState:stripState(r.capture.postState)}}:r)});
+        }else{
+          send(200,{steps:rows});
+        }
+        return true;
+      }
     }
     if(req.method==='POST' && url==='/v1/guide') {
       const input=z.object({history:z.array(z.object({role:z.enum(['user','assistant']),content:z.string().max(4000)}).strict()).max(8).default([]),currentStepId:z.string().uuid().optional(),stream:z.boolean().default(false),recordingId:z.string().uuid().optional(),question:z.string().max(1000).default(''),afterSeq:z.number().int().min(0).default(0),visibleNames:z.array(z.string().max(300)).max(100).default([]),visibleElements:z.array(z.object({automationId:z.string().max(300),role:z.string().max(80),name:z.string().max(300),enabled:z.boolean(),selected:z.boolean().nullable(),checkedValue:z.boolean().nullable(),expanded:z.boolean().nullable(),boundsNorm:z.tuple([z.number().min(0).max(1),z.number().min(0).max(1),z.number().min(0).max(1),z.number().min(0).max(1)]).nullable().optional()}).strict()).max(100).default([]),activeProcess:z.string().max(120).default('')}).parse(await read());
