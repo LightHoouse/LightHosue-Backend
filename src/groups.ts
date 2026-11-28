@@ -144,8 +144,13 @@ export async function groupRoute(req:IncomingMessage,res:ServerResponse,db:Db|un
       if(!recording) throw new Error('404:Rekaman tidak ditemukan dalam group ini.');
       const all=await steps.find({recordingId:recording.recordingId,groupId:group.groupId},{projection:{_id:0}}).sort({seq:1,timestamp:1}).toArray();
       if(!all.length)throw new Error('409:Belum ada langkah yang direkam.');
-      const leadingScrolls=input.afterSeq===0?all.findIndex(s=>s.event!=='scroll'):-1;
-      let selected=leadingScrolls>=3?all[leadingScrolls]:all.find(s=>s.seq>input.afterSeq);
+      const isLauncher=(p:string)=>/^(searchhost|searchapp|startmenuexperiencehost|shellexperiencehost|explorer)$/i.test(p||'');
+      const activeProc=(input.activeProcess||'').toLowerCase();
+      const remaining=all.filter(s=>s.seq>input.afterSeq);
+      const inActive=activeProc&&!isLauncher(activeProc)?remaining.filter(s=>(s.window?.process||'').toLowerCase()===activeProc):[];
+      const pool=inActive.length?inActive:remaining;
+      const leadingScrolls=input.afterSeq===0?pool.findIndex(s=>s.event!=='scroll'):-1;
+      let selected: (typeof all)[number] | undefined = leadingScrolls>=3?pool[leadingScrolls]:pool[0];
       let explanation='',source='recording',answerMode='guide';
       if(input.question.trim() && process.env.LAB_AI_URL) {
         const rateKey='ai:'+member.memberId,now=Date.now();const limit=attempts.get(rateKey)||{count:0,until:now+60000};if(limit.until<now){limit.count=0;limit.until=now+60000;}limit.count++;attempts.set(rateKey,limit);if(limit.count>12)throw new Error('429:Batas 12 pertanyaan AI per menit. Tunggu sebentar.');
