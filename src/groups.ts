@@ -29,7 +29,7 @@ function rateLimit(req:IncomingMessage) {
   for(const [k,v] of attempts) if(v.until<now) attempts.delete(k);
   const value=attempts.get(key) || {count:0,until:now+60000};
   value.count++; attempts.set(key,value);
-  if(value.count>60) throw new Error('429:Terlalu banyak permintaan. Coba satu menit lagi.');
+  if(value.count>60) throw new Error('429:Too many requests. Please try again in a minute.');
 }
 export async function groupIndexes(db:Db) {
   await Promise.all([
@@ -43,11 +43,11 @@ export async function groupIndexes(db:Db) {
 function describeMotion(m:any){
   if(!m||!Array.isArray(m.start)||!Array.isArray(m.end))return '';
   const pct=(v:number)=>Math.max(0,Math.min(100,Math.round(v*100)));
-  const zone=(x:number,y:number)=>`${y<0.33?'atas':y>0.66?'bawah':'tengah'}-${x<0.33?'kiri':x>0.66?'kanan':'tengah'}`;
+  const zone=(x:number,y:number)=>`${y<0.33?'top':y>0.66?'bottom':'middle'}-${x<0.33?'left':x>0.66?'right':'center'}`;
   const sx=Number(m.start[0]),sy=Number(m.start[1]),ex=Number(m.end[0]),ey=Number(m.end[1]);
   if(![sx,sy,ex,ey].every(Number.isFinite))return '';
   const pts=Array.isArray(m.points)?m.points.length:2;
-  return `drag dari ${zone(sx,sy)} (${pct(sx)}%,${pct(sy)}%) ke ${zone(ex,ey)} (${pct(ex)}%,${pct(ey)}%), ${pts} titik`;
+  return `drag from ${zone(sx,sy)} (${pct(sx)}%,${pct(sy)}%) to ${zone(ex,ey)} (${pct(ex)}%,${pct(ey)}%), ${pts} points`;
 }
 function summarizeStepForAI(s:any){
   const pre=s.capture?.preState, post=s.capture?.postState;
@@ -74,14 +74,14 @@ export async function groupRoute(req:IncomingMessage,res:ServerResponse,db:Db|un
   const send=(status:number,value:unknown)=>{res.statusCode=status;res.setHeader('content-type','application/json');res.end(JSON.stringify(value));};
   const streamEvent=(event:unknown)=>{if(!res.headersSent){res.setHeader('content-type','application/x-ndjson; charset=utf-8');res.setHeader('cache-control','no-cache, no-transform');res.setHeader('x-accel-buffering','no');res.flushHeaders();}res.write(JSON.stringify(event)+'\n');};
   try {
-    if(!db) throw new Error('503:Penyimpanan belum tersedia.');
+    if(!db) throw new Error('503:Storage is not available yet.');
     const groups=db.collection('groups'), members=db.collection('members'), recordings=db.collection('recordings'), steps=db.collection('recordedSteps');
     if(req.method==='POST' && ['/v1/groups','/v1/join'].includes(url)) {
       rateLimit(req);
       const input=z.object({name:text,groupName:text.optional(),device:deviceSchema.optional(),code:z.string().trim().toUpperCase().regex(/^[A-Z0-9]{8}$/).optional()}).parse(await read());
       const owner=url==='/v1/groups';
-      const group=owner ? {groupId:randomUUID(),name:input.groupName || 'Praktikum',code:randomBytes(4).toString('hex').toUpperCase(),active:true,expiresAt:expires()} : await groups.findOne({code:input.code || '',active:true,expiresAt:{$gt:new Date()}});
-      if(!group) throw new Error('404:Kode group tidak ditemukan atau sudah ditutup.');
+      const group=owner ? {groupId:randomUUID(),name:input.groupName || 'Lab Session',code:randomBytes(4).toString('hex').toUpperCase(),active:true,expiresAt:expires()} : await groups.findOne({code:input.code || '',active:true,expiresAt:{$gt:new Date()}});
+      if(!group) throw new Error('404:Group code not found or already closed.');
       if(owner) await groups.insertOne(group);
       const token=randomBytes(32).toString('base64url');
       const member={memberId:randomUUID(),groupId:group.groupId,name:input.name,role:owner?'assistant':'student',tokenHash:hash(token),device:input.device||null,peerIp:req.socket.remoteAddress||null,joinedAt:Date.now(),expiresAt:group.expiresAt};
@@ -90,10 +90,10 @@ export async function groupRoute(req:IncomingMessage,res:ServerResponse,db:Db|un
     }
     const bearer=req.headers.authorization?.startsWith('Bearer ') ? req.headers.authorization.slice(7) : '';
     const member=await members.findOne({tokenHash:hash(bearer),expiresAt:{$gt:new Date()}});
-    if(!member) throw new Error('401:Sesi tidak valid. Silakan join lagi.');
+    if(!member) throw new Error('401:Invalid session. Please join again.');
     const group=await groups.findOne({groupId:member.groupId,active:true,expiresAt:{$gt:new Date()}});
-    if(!group) throw new Error('410:Group sudah ditutup atau kedaluwarsa.');
-    const owner=()=>{if(member.role!=='assistant') throw new Error('403:Hanya asisten yang dapat merekam.');};
+    if(!group) throw new Error('410:Group has been closed or expired.');
+    const owner=()=>{if(member.role!=='assistant') throw new Error('403:Only assistants can record.');};
     if(req.method==='GET' && url==='/v1/group') {
       send(200,{group:{groupId:group.groupId,name:group.name,code:group.code,askEnabled:group.askEnabled!==false},role:member.role,name:member.name,
         members:await members.find({groupId:group.groupId,expiresAt:{$gt:new Date()}},{projection:{_id:0,name:1,role:1,memberId:1,...(member.role==='assistant'?{device:1,peerIp:1,joinedAt:1}:{})}}).toArray(),
@@ -111,23 +111,23 @@ export async function groupRoute(req:IncomingMessage,res:ServerResponse,db:Db|un
     const match=url.match(/^\/v1\/recordings\/([\w-]+)\/(steps|stop)$/);
     if(match) {
       const recording=await recordings.findOne({recordingId:match[1],groupId:group.groupId});
-      if(!recording) throw new Error('404:Rekaman tidak ditemukan dalam group ini.');
+      if(!recording) throw new Error('404:Recording not found in this group.');
       if(req.method==='POST' && match[2]==='stop') {owner();await recordings.updateOne({recordingId:match[1]},{$set:{status:'ready'}});send(200,{ok:true});return true;}
       if(req.method==='POST' && match[2]==='steps') {
         owner();
         const input=stepSchema.parse(await read());
-        if(recording.process!=='*' && input.window.process!==recording.process) throw new Error('400:Jendela berbeda dari rekaman.');
+        if(recording.process!=='*' && input.window.process!==recording.process) throw new Error('400:Window does not match recording.');
         const existing=await steps.findOne({recordingId:match[1],eventId:input.eventId});
         if(existing){
           if(input.enrichment && input.capture?.postState){
-            if(existing.event!==input.event || JSON.stringify(existing.target)!==JSON.stringify(input.target) || existing.timestamp!==input.timestamp)throw new Error('409:Identitas langkah tidak cocok.');
+            if(existing.event!==input.event || JSON.stringify(existing.target)!==JSON.stringify(input.target) || existing.timestamp!==input.timestamp)throw new Error('409:Step identity mismatch.');
             await steps.updateOne({stepId:existing.stepId},{$set:{'capture.postState':input.capture.postState,'contract.context.postState':{...input.capture.postState,urlPattern:null,expectedElements:[]}}});
           }
           send(200,{stepId:existing.stepId});return true;
         }
-        if(recording.status!=='recording' || input.enrichment)throw new Error('409:Rekaman selesai atau langkah awal belum diterima.');
+        if(recording.status!=='recording' || input.enrichment)throw new Error('409:Recording finished or initial step not received yet.');
         const next=await recordings.findOneAndUpdate({recordingId:match[1],status:'recording',$or:[{nextSeq:{$lt:2000}},{nextSeq:{$exists:false}}]},{$inc:{nextSeq:1}},{returnDocument:'after'});
-        if(!next)throw new Error('409:Rekaman selesai atau batas 2000 langkah tercapai.');
+        if(!next)throw new Error('409:Recording finished or 2000-step limit reached.');
         const step={...input,stepId:randomUUID(),recordingId:match[1],groupId:group.groupId,seq:next.nextSeq,typedText:null,typedTextSensitive:input.event==='type',expiresAt:group.expiresAt};
         const previous=await steps.findOne({recordingId:match[1],seq:next.nextSeq-1});
         const document={...step,contract:recordContract(step,member.memberId,previous?.stepId||null)};
@@ -147,13 +147,13 @@ export async function groupRoute(req:IncomingMessage,res:ServerResponse,db:Db|un
     }
     if(req.method==='POST' && url==='/v1/guide') {
       const input=z.object({history:z.array(z.object({role:z.enum(['user','assistant']),content:z.string().max(4000)}).strict()).max(8).default([]),currentStepId:z.string().uuid().optional(),stream:z.boolean().default(false),recordingId:z.string().uuid().optional(),question:z.string().max(1000).default(''),afterSeq:z.number().int().min(0).default(0),visibleNames:z.array(z.string().max(300)).max(100).default([]),visibleElements:z.array(z.object({automationId:z.string().max(300),role:z.string().max(80),name:z.string().max(300),enabled:z.boolean(),selected:z.boolean().nullable(),checkedValue:z.boolean().nullable(),expanded:z.boolean().nullable(),boundsNorm:z.tuple([z.number().min(0).max(1),z.number().min(0).max(1),z.number().min(0).max(1),z.number().min(0).max(1)]).nullable().optional()}).strict()).max(100).default([]),activeProcess:z.string().max(120).default('')}).parse(await read());
-      if(group.askEnabled===false && member.role==='student')throw new Error('403:Asisten sedang menonaktifkan bantuan untuk sesi ini.');
+      if(group.askEnabled===false && member.role==='student')throw new Error('403:The assistant has disabled help for this session.');
       const questionId=input.question.trim()?randomUUID():undefined;
       if(questionId)await db.collection('questions').insertOne({questionId,groupId:group.groupId,memberId:member.memberId,name:member.name,device:member.device||null,peerIp:member.peerIp||null,question:input.question,at:Date.now(),expiresAt:group.expiresAt});
       const recording=await recordings.findOne({...(input.recordingId?{recordingId:input.recordingId}:{nextSeq:{$gt:0}}),groupId:group.groupId},{sort:{createdAt:-1}});
-      if(!recording) throw new Error('404:Rekaman tidak ditemukan dalam group ini.');
+      if(!recording) throw new Error('404:No recording found in this group.');
       const all=await steps.find({recordingId:recording.recordingId,groupId:group.groupId},{projection:{_id:0}}).sort({seq:1,timestamp:1}).toArray();
-      if(!all.length)throw new Error('409:Belum ada langkah yang direkam.');
+      if(!all.length)throw new Error('409:No steps have been recorded yet.');
       const isLauncher=(p:string)=>/^(searchhost|searchapp|startmenuexperiencehost|shellexperiencehost|explorer)$/i.test(p||'');
       const activeProc=(input.activeProcess||'').toLowerCase();
       const remaining=all.filter(s=>s.seq>input.afterSeq);
@@ -163,49 +163,49 @@ export async function groupRoute(req:IncomingMessage,res:ServerResponse,db:Db|un
       let selected: (typeof all)[number] | undefined = leadingScrolls>=3?pool[leadingScrolls]:pool[0];
       let explanation='',source='recording',answerMode='guide';
       if(input.question.trim() && process.env.LAB_AI_URL) {
-        const rateKey='ai:'+member.memberId,now=Date.now();const limit=attempts.get(rateKey)||{count:0,until:now+60000};if(limit.until<now){limit.count=0;limit.until=now+60000;}limit.count++;attempts.set(rateKey,limit);if(limit.count>12)throw new Error('429:Batas 12 pertanyaan AI per menit. Tunggu sebentar.');
+        const rateKey='ai:'+member.memberId,now=Date.now();const limit=attempts.get(rateKey)||{count:0,until:now+60000};if(limit.until<now){limit.count=0;limit.until=now+60000;}limit.count++;attempts.set(rateKey,limit);if(limit.count>12)throw new Error('429:Limit of 12 AI questions per minute reached. Please wait a moment.');
         let response;
-        try{response=await fetch(`${process.env.LAB_AI_URL}/guide${input.stream?'/stream':''}`,{method:'POST',headers:{'content-type':'application/json',authorization:`Bearer ${process.env.LAB_AI_TOKEN || ''}`},body:JSON.stringify({question:input.question,history:input.history,currentStepId:input.currentStepId&&all.some(s=>s.stepId===input.currentStepId)?input.currentStepId:undefined,visibleNames:input.visibleNames,visibleElements:input.visibleElements,activeProcess:input.activeProcess,steps:all.map(summarizeStepForAI)}),signal:AbortSignal.timeout(60000)});}catch{throw new Error('503:AI belum dapat dihubungi. Coba lagi sebentar.');}
-        if(!response.ok)throw new Error('503:AI belum tersedia. Coba lagi atau gunakan Langkah berikutnya.');
+        try{response=await fetch(`${process.env.LAB_AI_URL}/guide${input.stream?'/stream':''}`,{method:'POST',headers:{'content-type':'application/json',authorization:`Bearer ${process.env.LAB_AI_TOKEN || ''}`},body:JSON.stringify({question:input.question,history:input.history,currentStepId:input.currentStepId&&all.some(s=>s.stepId===input.currentStepId)?input.currentStepId:undefined,visibleNames:input.visibleNames,visibleElements:input.visibleElements,activeProcess:input.activeProcess,steps:all.map(summarizeStepForAI)}),signal:AbortSignal.timeout(60000)});}catch{throw new Error('503:Could not reach AI service. Please try again shortly.');}
+        if(!response.ok)throw new Error('503:AI is currently unavailable. Try again or use Next step.');
         if(input.stream){
           let finished=false,selectionReceived=false;selected=undefined;
           for await(const event of readEvents(response)){
-            if(event.type==='selection'){if(selectionReceived)throw new Error('503:Seleksi AI tidak valid.');selectionReceived=true;answerMode=typeof event.mode==='string'?event.mode:'guide';if(!['guide','explain','clarify'].includes(answerMode))throw new Error('503:Mode jawaban tidak valid.');selected=all.find(s=>s.stepId===event.stepId);if((event.stepId!=null&&!selected)||(answerMode==='guide'&&!selected))throw new Error('404:AI tidak menemukan langkah dalam rekaman ini.');}
-            else if(event.type==='delta'){if(!selectionReceived||typeof event.text!=='string'||explanation.length+event.text.length>4000)throw new Error('503:Stream AI tidak valid.');explanation+=event.text;streamEvent({type:'delta',text:event.text});}
+            if(event.type==='selection'){if(selectionReceived)throw new Error('503:Invalid AI selection.');selectionReceived=true;answerMode=typeof event.mode==='string'?event.mode:'guide';if(!['guide','explain','clarify'].includes(answerMode))throw new Error('503:Invalid answer mode.');selected=all.find(s=>s.stepId===event.stepId);if((event.stepId!=null&&!selected)||(answerMode==='guide'&&!selected))throw new Error('404:AI could not find a matching step in this recording.');}
+            else if(event.type==='delta'){if(!selectionReceived||typeof event.text!=='string'||explanation.length+event.text.length>4000)throw new Error('503:Invalid AI stream.');explanation+=event.text;streamEvent({type:'delta',text:event.text});}
             else if(event.type==='done'){finished=true;}
-            else if(event.type==='error')throw new Error('503:AI terputus atau tidak menemukan langkah yang sesuai. Coba lagi.');
+            else if(event.type==='error')throw new Error('503:AI disconnected or could not find a matching step. Please try again.');
           }
-          if(!finished||!selectionReceived||!explanation)throw new Error('503:Jawaban AI terputus. Coba lagi.');
+          if(!finished||!selectionReceived||!explanation)throw new Error('503:AI response was interrupted. Please try again.');
         }else{
           const result=await response.json() as {stepId?:string;explanation?:string};
-          selected=all.find(s=>s.stepId===result.stepId);if(!selected)throw new Error('404:AI tidak menemukan langkah yang sesuai dalam rekaman ini.');
+          selected=all.find(s=>s.stepId===result.stepId);if(!selected)throw new Error('404:AI could not find a matching step in this recording.');
           explanation=typeof result.explanation==='string'?result.explanation.slice(0,600):'';
         }
         source='ai';
       } else if(input.question.trim()) {
         const words=input.question.toLowerCase().split(/\W+/).filter(w=>w.length>2);
         const ranked=all.map(s=>({step:s,score:words.filter(w=>`${s.target.name} ${s.target.automationId} ${s.event}`.toLowerCase().includes(w)).length})).sort((a,b)=>b.score-a.score);
-        if(!ranked[0]?.score)throw new Error('404:Tidak ada langkah yang cocok. Coba nama tombol atau gunakan Langkah berikutnya.');
+        if(!ranked[0]?.score)throw new Error('404:No matching step found. Try a button name or use Next step.');
         selected=ranked[0].step;
       }
       if(questionId)await db.collection('questions').updateOne({questionId,groupId:group.groupId},{$set:{answer:explanation||null,source,answerMode,stepId:selected?.stepId||null,answeredAt:Date.now()}});
       if(answerMode!=='guide'){const command={cmdId:randomUUID(),source,answerMode,explanation,total:all.length};if(input.stream){streamEvent({type:'result',command});res.end();}else send(200,command);return true;}
       if(!selected){send(200,{done:true});return true;}
-      const verbs:Record<string,string>={click:'Klik',doubleClick:'Klik dua kali',rightClick:'Klik kanan',scroll:'Scroll',dragDrop:'Drag pada',keypress:'Gunakan shortcut pada',type:'Isi dengan nilai milikmu pada'};
+      const verbs:Record<string,string>={click:'Click',doubleClick:'Double-click',rightClick:'Right-click',scroll:'Scroll',dragDrop:'Drag on',keypress:'Use shortcut on',type:'Type into'};
       const compactState=(st:any)=>st?{...st,elements:Array.isArray(st.elements)?st.elements.map((e:any)=>({automationId:e.automationId,role:e.role,name:e.name,enabled:e.enabled,selected:e.selected,checkedValue:e.checkedValue,expanded:e.expanded})):[]}:null;
       const {contract:_contract,...stepForClient}=selected;
       if(stepForClient.capture){stepForClient.capture={...stepForClient.capture,preState:compactState(stepForClient.capture.preState),postState:compactState(stepForClient.capture.postState)};}
-      const command={cmdId:randomUUID(),source,explanation,mode:'guide',step:stepForClient,say:`${verbs[selected.event]} ${selected.target.name || selected.target.automationId || selected.target.controlType}${selected.event==='scroll' ? ' '+(selected.direction==='up'?'ke atas':'ke bawah'):''}.`,total:all.length};if(input.stream){streamEvent({type:'result',command});res.end();}else send(200,command);return true;
+      const command={cmdId:randomUUID(),source,explanation,mode:'guide',step:stepForClient,say:`${verbs[selected.event]} ${selected.target.name || selected.target.automationId || selected.target.controlType}${selected.event==='scroll' ? ' '+(selected.direction==='up'?'up':'down'):''}.`,total:all.length};if(input.stream){streamEvent({type:'result',command});res.end();}else send(200,command);return true;
     }
     if(req.method==='POST' && url==='/v1/ack') {
       const input=z.object({cmdId:z.string().uuid(),stepId:z.string().uuid(),resolved:z.boolean(),strategy:z.string().max(80).nullable(),interaction:z.enum(['target-clicked','gesture-completed']).optional(),outcome:z.enum(['observed','not-observed','unverifiable']).optional()}).parse(await read());
-      if(!await steps.findOne({stepId:input.stepId,groupId:group.groupId}))throw new Error('404:Langkah tidak ditemukan.');
+      if(!await steps.findOne({stepId:input.stepId,groupId:group.groupId}))throw new Error('404:Step not found.');
       await db.collection('guideAcks').insertOne({...input,groupId:group.groupId,memberId:member.memberId,expiresAt:group.expiresAt,at:Date.now()});send(200,{ok:true});return true;
     }
-    throw new Error('404:Endpoint tidak ditemukan.');
+    throw new Error('404:Endpoint not found.');
   } catch(error) {
     const message=error instanceof Error?error.message:'';const match=message.match(/^(\d{3}):(.*)$/);
-    if(res.headersSent){streamEvent({type:'error',message:match?match[2]:'Jawaban terputus. Coba lagi.'});res.end();return true;}
-    send(match?Number(match[1]):400,{error:match?match[2]:'Data tidak valid. Periksa isian dan coba lagi.'});return true;
+    if(res.headersSent){streamEvent({type:'error',message:match?match[2]:'Response interrupted. Please try again.'});res.end();return true;}
+    send(match?Number(match[1]):400,{error:match?match[2]:'Invalid data. Check your input and try again.'});return true;
   }
 }
