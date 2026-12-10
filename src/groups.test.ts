@@ -109,5 +109,18 @@ test('real Mongo group ownership, recording, guidance isolation and closure',asy
   await call('/v1/group/close',{},a.data.token);
   assert.equal((await call('/v1/group',undefined,s.data.token)).status,410);
   assert.equal((await call('/v1/join',{name:'Late',code:a.data.group.code})).status,404);
+  const bulk=await call('/v1/recordings',{name:'Bulk',process:'com.example.fixture'},b.data.token);
+  const bulkRoute='/v1/recordings/'+bulk.data.recordingId+'/steps';
+  const bulkSteps=Array.from({length:120},()=>({...step,eventId:randomUUID(),window:{...step.window,url:'https://test:example@example.test/path?q=sample#bookmark'}}));
+  for(let offset=0;offset<bulkSteps.length;offset+=20){
+    assert.equal((await call(bulkRoute+'/batch',{steps:bulkSteps.slice(offset,offset+20)},b.data.token)).status,200);
+  }
+  assert.equal((await call(bulkRoute+'/batch',{steps:bulkSteps.slice(0,20)},b.data.token)).status,200);
+  assert.equal((await call(bulkRoute,{eventId:bulkSteps[5].eventId,enrichment:true,postState:state},b.data.token)).status,200);
+  assert.equal((await call(bulkRoute,{eventId:randomUUID(),enrichment:true,postState:state},b.data.token)).status,409);
+  const bulkRead=await call(bulkRoute,undefined,b.data.token);
+  assert.deepEqual(bulkRead.data.steps.map((row:any)=>row.seq),Array.from({length:120},(_,index)=>index+1));
+  assert.equal(bulkRead.data.steps[5].window.url,'https://example.test');
+  assert.deepEqual(bulkRead.data.steps[5].capture.postState,state);
  }finally{await new Promise<void>(r=>server.close(()=>r()));await db.dropDatabase();await client.close();await mongo?.stop();}
 });

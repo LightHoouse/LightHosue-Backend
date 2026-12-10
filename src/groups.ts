@@ -12,19 +12,29 @@ const groupSettingsSchema=z.object({askEnabled:z.boolean().optional(),promptLimi
   .refine(settings=>Object.keys(settings).length>0);
 const studentLimitSchema=z.object({promptLimit:promptLimitSchema.nullable()}).strict();
 const target = z.object({ automationId:z.string().max(300), name:z.string().max(300), controlType:z.string().max(80) }).strict();
+const browserOrigin=z.string().max(500).nullish().transform(value=>{
+  if(!value)return value;
+  try{
+    const parsed=new URL(value);
+    return parsed.protocol==='https:'||parsed.protocol==='http:'?parsed.origin:null;
+  }catch{return null;}
+});
 const observedElement=z.object({automationId:z.string().max(300),role:z.string().max(80),name:z.string().max(300),enabled:z.boolean(),selected:z.boolean().nullable(),checkedValue:z.boolean().nullable(),expanded:z.boolean().nullable(),boundsNorm:z.tuple([z.number().min(0).max(1),z.number().min(0).max(1),z.number().min(0).max(1),z.number().min(0).max(1)]).nullable().optional()}).strict();
 const observedState=z.object({windowTitle:z.string().max(512),visibleNames:z.array(z.string().max(300)).max(100),elements:z.array(observedElement).max(100),observedAt:z.number().finite()}).strict();
 const captureSchema=z.object({surface:z.enum(['uia','ax']),preState:observedState.nullable(),postState:observedState.nullable(),details:z.object({className:z.string().max(300),ancestors:z.array(z.object({role:z.string().max(80),name:z.string().max(300)}).strict()).max(5),supportedPatterns:z.array(z.string().max(120)).max(50),enabled:z.boolean(),bboxNorm:z.array(z.number().finite()).length(4),appVersion:z.string().max(120)}).strict(),env:z.object({os:z.string().max(300),dpi:z.number().positive().nullable(),resolution:z.array(z.number().int()).length(2),monitorCount:z.number().int().positive(),locale:z.string().max(80)}).strict()}).strict();
 const stepSchema = z.object({
   eventId:z.string().uuid(), event:z.enum(['click','doubleClick','rightClick','scroll','type','dragDrop','keypress']),
-  target, window:z.object({process:text,title:z.string().max(300),url:z.string().max(500).nullable().optional()}).strict(),
-  key:z.string().regex(/^(?:[A-Z0-9]|F(?:[1-9]|1[0-2])|Delete|Escape|Tab|Enter)$/).optional(),
+  target, window:z.object({process:text,title:z.string().max(300),url:browserOrigin}).strict(),
+  key:z.string().regex(/^(?:[A-Z0-9]|F(?:[1-9]|1[0-2])|Delete|Escape|Tab|Enter|Arrow(?:Left|Right|Up|Down)|Home|End|PageUp|PageDown|Plus|Minus)$/).optional(),
   modifiers:z.array(z.enum(['Control','Shift','Alt','Meta','Space'])).max(5).optional(),button:z.enum(['left','right','middle']).optional(),
   scrollDelta:z.tuple([z.number().int().min(-12000).max(12000),z.number().int().min(-12000).max(12000)]).optional(),
   motion:z.object({points:z.array(z.tuple([z.number().min(0).max(1),z.number().min(0).max(1)])).min(2).max(256).optional(),start:z.tuple([z.number().min(0).max(1),z.number().min(0).max(1)]),end:z.tuple([z.number().min(0).max(1),z.number().min(0).max(1)])}).strict().optional(), pointNorm:z.tuple([z.number().min(0).max(1),z.number().min(0).max(1)]).optional(),
   capture:captureSchema.optional(), enrichment:z.boolean().default(false),
   timestamp:z.number().finite(), direction:z.enum(['up','down']).optional(),
 }).strict().refine(s=>s.event!=='dragDrop'||!!s.motion,{message:'Drag requires relative start and end'}).refine(s=>s.event!=='scroll'||!!s.direction,{message:'Scroll requires direction'}).refine(s=>s.event!=='keypress'||!!s.key,{message:'Keypress requires key'});
+const stepDeltaSchema=z.object({eventId:z.string().uuid(),enrichment:z.literal(true),postState:observedState}).strict();
+const recordingUploadSchema=z.union([stepDeltaSchema,stepSchema]);
+const batchUploadSchema=z.object({steps:z.array(stepSchema).min(1).max(20)}).strict();
 const hash = (s:string) => createHash('sha256').update(s).digest('hex');
 const expires = () => new Date(Date.now()+7*86400000);
 const attempts = new Map<string,{count:number,until:number}>();
@@ -133,30 +143,44 @@ export async function groupRoute(req:IncomingMessage,res:ServerResponse,db:Db|un
       const recording={recordingId:randomUUID(),groupId:group.groupId,name:input.name,process:input.process,status:'recording',createdAt:Date.now(),expiresAt:group.expiresAt};
       await recordings.insertOne(recording);send(201,recording);return true;
     }
-    const match=url.match(/^\/v1\/recordings\/([\w-]+)\/(steps|stop)$/);
+    const match=url.match(/^\/v1\/recordings\/([\w-]+)\/(steps(?:\/batch)?|stop)$/);
     if(match) {
       const recording=await recordings.findOne({recordingId:match[1],groupId:group.groupId});
       if(!recording) throw new Error('404:Recording not found in this group.');
       if(req.method==='POST' && match[2]==='stop') {owner();await recordings.updateOne({recordingId:match[1]},{$set:{status:'ready'}});send(200,{ok:true});return true;}
-      if(req.method==='POST' && match[2]==='steps') {
+      if(req.method==='POST' && (match[2]==='steps'||match[2]==='steps/batch')) {
         owner();
-        const input=stepSchema.parse(await read());
-        if(recording.process!=='*' && input.window.process!==recording.process) throw new Error('400:Window does not match recording.');
-        const existing=await steps.findOne({recordingId:match[1],eventId:input.eventId});
-        if(existing){
-          if(input.enrichment && input.capture?.postState){
-            if(existing.event!==input.event || JSON.stringify(existing.target)!==JSON.stringify(input.target) || existing.timestamp!==input.timestamp)throw new Error('409:Step identity mismatch.');
-            await steps.updateOne({stepId:existing.stepId},{$set:{'capture.postState':input.capture.postState,'contract.context.postState':{...input.capture.postState,urlPattern:null,expectedElements:[]}}});
+        const body=await read();
+        const batch=match[2]==='steps/batch';
+        const entries=batch?batchUploadSchema.parse(body).steps:[recordingUploadSchema.parse(body)];
+        const saved:{stepId:string;status:number}[]=[];
+        for(const input of entries){
+          if('postState' in input){
+            const applied=await steps.findOneAndUpdate({recordingId:match[1],eventId:input.eventId},{$set:{'capture.postState':input.postState,'contract.context.postState':{...input.postState,urlPattern:null,expectedElements:[]}}},{projection:{stepId:1}});
+            if(!applied)throw new Error('409:Initial step not received yet.');
+            saved.push({stepId:applied.stepId,status:200});continue;
           }
-          send(200,{stepId:existing.stepId});return true;
+          if(recording.process!=='*' && input.window.process!==recording.process) throw new Error('400:Window does not match recording.');
+          const existing=await steps.findOne({recordingId:match[1],eventId:input.eventId});
+          if(existing){
+            if(input.enrichment && input.capture?.postState){
+              if(existing.event!==input.event || JSON.stringify(existing.target)!==JSON.stringify(input.target) || existing.timestamp!==input.timestamp)throw new Error('409:Step identity mismatch.');
+              await steps.updateOne({stepId:existing.stepId},{$set:{'capture.postState':input.capture.postState,'contract.context.postState':{...input.capture.postState,urlPattern:null,expectedElements:[]}}});
+            }
+            saved.push({stepId:existing.stepId,status:200});continue;
+          }
+          if(recording.status!=='recording' || input.enrichment)throw new Error('409:Recording finished or initial step not received yet.');
+          const next=await recordings.findOneAndUpdate({recordingId:match[1],status:'recording',$or:[{nextSeq:{$lt:2000}},{nextSeq:{$exists:false}}]},{$inc:{nextSeq:1}},{returnDocument:'after'});
+          if(!next)throw new Error('409:Recording finished or 2000-step limit reached.');
+          const step={...input,stepId:randomUUID(),recordingId:match[1],groupId:group.groupId,seq:next.nextSeq,typedText:null,typedTextSensitive:input.event==='type',expiresAt:group.expiresAt};
+          const previous=await steps.findOne({recordingId:match[1],seq:next.nextSeq-1});
+          const document={...step,contract:recordContract(step,member.memberId,previous?.stepId||null)};
+          try{await steps.insertOne(document);if(previous)await steps.updateOne({stepId:previous.stepId},{$set:{'contract.nextStepId':step.stepId}});}catch(error){const duplicate=await steps.findOne({recordingId:match[1],eventId:input.eventId});if(duplicate){saved.push({stepId:duplicate.stepId,status:200});continue;}throw error;}
+          saved.push({stepId:step.stepId,status:201});
         }
-        if(recording.status!=='recording' || input.enrichment)throw new Error('409:Recording finished or initial step not received yet.');
-        const next=await recordings.findOneAndUpdate({recordingId:match[1],status:'recording',$or:[{nextSeq:{$lt:2000}},{nextSeq:{$exists:false}}]},{$inc:{nextSeq:1}},{returnDocument:'after'});
-        if(!next)throw new Error('409:Recording finished or 2000-step limit reached.');
-        const step={...input,stepId:randomUUID(),recordingId:match[1],groupId:group.groupId,seq:next.nextSeq,typedText:null,typedTextSensitive:input.event==='type',expiresAt:group.expiresAt};
-        const previous=await steps.findOne({recordingId:match[1],seq:next.nextSeq-1});
-        const document={...step,contract:recordContract(step,member.memberId,previous?.stepId||null)};
-        try{await steps.insertOne(document);if(previous)await steps.updateOne({stepId:previous.stepId},{$set:{'contract.nextStepId':step.stepId}});}catch(error){const duplicate=await steps.findOne({recordingId:match[1],eventId:input.eventId});if(duplicate){send(200,{stepId:duplicate.stepId});return true;}throw error;}send(201,{stepId:step.stepId});return true;
+        if(batch)send(200,{steps:saved.map(({stepId})=>({stepId}))});
+        else send(saved[0].status,{stepId:saved[0].stepId});
+        return true;
       }
       if(req.method==='GET' && match[2]==='steps') {
         const compact=(req.url||'').includes('compact=1');
