@@ -21,6 +21,8 @@ The desktop group flow uses HTTPS and member tokens; no service credentials are 
 `POST /v1/groups` creates an assistant membership; `POST /v1/join` exchanges a group code for a student membership. Use the returned member token as a Bearer token on all other `/v1` routes.
 
 - `GET /v1/group`: members and recordings in the current group.
+- `POST /v1/group/settings`: set the default prompt limit or pause student questions (assistant only). A null limit means unlimited.
+- `POST /v1/group/students/:memberId/prompt-limit`: override the limit for one student (assistant only). A null override restores the group default.
 - `POST /v1/recordings`: start a recording (assistant only).
 - `POST /v1/recordings/:id/steps`: append an idempotent, validated native action; typed values are rejected.
 - `POST /v1/recordings/:id/stop`: finish a recording.

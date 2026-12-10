@@ -13,7 +13,8 @@ test('real Mongo group ownership, recording, guidance isolation and closure',asy
  async function call(route:string,body?:unknown,token?:string){const r=await fetch(base+route,{method:body===undefined?'GET':'POST',headers:{'content-type':'application/json',...(token?{authorization:`Bearer ${token}`}:{})},body:body===undefined?undefined:JSON.stringify(body)});return {status:r.status,data:await r.json() as any};}
  try {
   const a=await call('/v1/groups',{name:'Assistant',groupName:'A'});assert.equal(a.status,201);
-  const s=await call('/v1/join',{name:'Student',code:a.data.group.code,device:{deviceId:randomUUID(),localIps:['192.168.1.12']}});assert.equal(s.data.role,'student');
+  const device={deviceId:randomUUID(),localIps:['192.168.1.12']};
+  let s=await call('/v1/join',{name:'Student',code:a.data.group.code,device});assert.equal(s.data.role,'student');
   const b=await call('/v1/groups',{name:'Other',groupName:'B'});
   assert.equal((await call('/v1/group')).status,401);
   assert.equal((await call('/v1/recordings',{name:'Bad',process:'fixture'},s.data.token)).status,403);
@@ -36,6 +37,35 @@ test('real Mongo group ownership, recording, guidance isolation and closure',asy
   assert.equal((await call('/v1/activity',undefined,b.data.token)).data.questions.length,0);
   const activity=await call('/v1/activity',undefined,a.data.token);assert.ok(activity.data.questions.some((q:any)=>q.question==='Simpan'&&q.name==='Student'));
   const roster=await call('/v1/group',undefined,a.data.token);assert.deepEqual(roster.data.members.find((m:any)=>m.role==='student').device.localIps,['192.168.1.12']);const studentRoster=await call('/v1/group',undefined,s.data.token);assert.equal(studentRoster.data.members.find((m:any)=>m.role==='student').device,undefined);
+
+  const limitRoute='/v1/group/students/'+s.data.memberId+'/prompt-limit';
+  assert.equal((await call('/v1/group/settings',{promptLimit:3},a.data.token)).status,200);
+  const simultaneous=await Promise.all([call('/v1/guide',{question:'Simpan'},s.data.token),call('/v1/guide',{question:'Simpan'},s.data.token)]);
+  assert.deepEqual(simultaneous.map(reply=>reply.status).sort(),[200,429]);
+  assert.equal((await call('/v1/guide',{recordingId:r.data.recordingId},s.data.token)).status,200);
+  assert.equal((await call(limitRoute,{promptLimit:4},s.data.token)).status,403);
+  assert.equal((await call(limitRoute,{promptLimit:4},b.data.token)).status,404);
+  assert.equal((await call(limitRoute,{promptLimit:4},a.data.token)).status,200);
+  assert.equal((await call('/v1/guide',{question:'Simpan'},s.data.token)).status,200);
+  const previous=s;
+  assert.equal((await call('/v1/leave',{},s.data.token)).status,200);
+  assert.equal((await call('/v1/group',undefined,previous.data.token)).status,401);
+  s=await call('/v1/join',{name:'Student',code:a.data.group.code,device});
+  assert.equal(s.data.memberId,previous.data.memberId);
+  assert.deepEqual((await call('/v1/group',undefined,s.data.token)).data.promptUsage,{used:4,limit:4});
+  assert.equal((await call(limitRoute,{promptLimit:null},a.data.token)).status,200);
+  assert.equal((await call('/v1/group/settings',{promptLimit:null},a.data.token)).status,200);
+
+  const ack={cmdId:guide.data.cmdId,stepId:guide.data.step.stepId,resolved:false,strategy:null,blockedBy:'target'};
+  assert.equal((await call('/v1/ack',ack,s.data.token)).status,200);
+  const progress=(await call('/v1/group',undefined,a.data.token)).data.members.find((m:any)=>m.memberId===s.data.memberId).guideProgress;
+  assert.equal(progress.state,'blocked');assert.equal(progress.reason,'target');assert.equal(progress.seq,1);
+  assert.equal((await call('/v1/group',undefined,s.data.token)).data.members.find((m:any)=>m.memberId===s.data.memberId).guideProgress,undefined);
+  const resume={...ack,cmdId:randomUUID(),resolved:true,blockedBy:undefined};
+  await call('/v1/ack',resume,s.data.token);
+  await call('/v1/ack',{...resume,interaction:'target-clicked'},s.data.token);
+  await call('/v1/ack',{...ack,blockedBy:'lost'},s.data.token);
+  assert.equal((await call('/v1/group',undefined,a.data.token)).data.members.find((m:any)=>m.memberId===s.data.memberId).guideProgress.state,'completed');
 
   let releaseStream=()=>{}, streamMode='success';
   const ai=createServer(async(req,res)=>{
