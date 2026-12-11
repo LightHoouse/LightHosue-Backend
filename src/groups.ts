@@ -52,7 +52,10 @@ export async function groupIndexes(db:Db) {
     db.collection('members').createIndex({joinKey:1},{unique:true,partialFilterExpression:{joinKey:{$type:'string'}}}),
     db.collection('recordedSteps').createIndex({recordingId:1,eventId:1},{unique:true}),
     db.collection('recordedSteps').createIndex({recordingId:1,seq:1},{unique:true}),
-    ...['groups','members','recordings','recordedSteps','guideAcks','questions'].map(c=>db.collection(c).createIndex({expiresAt:1},{expireAfterSeconds:0})),
+    ...['groups','members','recordings','recordedSteps','guideAcks','questions','announcements','nudges'].map(c=>db.collection(c).createIndex({expiresAt:1},{expireAfterSeconds:0})),
+    db.collection('guideAcks').createIndex({groupId:1,stepId:1,at:1}),
+    db.collection('nudges').createIndex({groupId:1,memberId:1,at:1}),
+    db.collection('announcements').createIndex({groupId:1,at:1}),
   ]);
 }
 function describeMotion(m:any){
@@ -126,6 +129,72 @@ export async function groupRoute(req:IncomingMessage,res:ServerResponse,db:Db|un
         recordings:await recordings.find({groupId:group.groupId},{projection:{_id:0}}).sort({createdAt:-1}).limit(50).toArray()}); return true;
     }
     if(req.method==='GET' && url==='/v1/activity') {owner();send(200,{questions:await db.collection('questions').find({groupId:group.groupId},{projection:{_id:0,groupId:0,expiresAt:0}}).sort({at:-1}).limit(200).toArray()});return true;}
+    if(req.method==='GET' && url==='/v1/classroom') {
+      owner();
+      const wanted=new URL(req.url||'/','http://local').searchParams.get('recordingId');
+      const recording=await recordings.findOne({groupId:group.groupId,...(wanted&&/^[0-9a-f-]{36}$/i.test(wanted)?{recordingId:wanted}:{nextSeq:{$gt:0}})},{sort:{createdAt:-1},projection:{_id:0,expiresAt:0,groupId:0}});
+      const stepIds=recording?(await steps.find({recordingId:recording.recordingId,groupId:group.groupId},{projection:{_id:0,stepId:1}}).toArray()).map(row=>row.stepId):[];
+      const [roster,acks,questions,announcements]=await Promise.all([
+        members.find({groupId:group.groupId,role:'student',expiresAt:{$gt:new Date()}},{projection:{_id:0,memberId:1,name:1,device:1,peerIp:1,joinedAt:1,leftAt:1,promptsUsed:1,promptLimitOverride:1,guideProgress:1,helpRequestedAt:1,helpedAt:1,assistantComingAt:1}}).toArray(),
+        stepIds.length?db.collection('guideAcks').find({groupId:group.groupId,stepId:{$in:stepIds}},{projection:{_id:0,memberId:1,stepId:1,at:1,resolved:1,interaction:1,blockedBy:1}}).sort({at:1}).limit(20000).toArray():[],
+        db.collection('questions').find({groupId:group.groupId},{projection:{_id:0,memberId:1,name:1,stepId:1,question:1,answer:1,answerMode:1,at:1}}).sort({at:-1}).limit(500).toArray(),
+        db.collection('announcements').find({groupId:group.groupId},{projection:{_id:0,announcementId:1,text:1,at:1}}).sort({at:-1}).limit(20).toArray(),
+      ]);
+      send(200,{now:Date.now(),group:{groupId:group.groupId,name:group.name,askEnabled:group.askEnabled!==false,promptLimit:group.promptLimit??null,explainedSteps:group.explainedSteps??{}},
+        recording:recording??null,students:roster,acks,questions,announcements});
+      return true;
+    }
+    if(req.method==='POST' && url==='/v1/classroom/announce') {
+      owner();
+      const input=z.object({text:z.string().trim().min(1).max(500)}).strict().parse(await read());
+      const announcement={announcementId:randomUUID(),groupId:group.groupId,text:input.text,at:Date.now(),expiresAt:group.expiresAt};
+      await db.collection('announcements').insertOne(announcement);
+      send(201,{announcementId:announcement.announcementId,at:announcement.at});return true;
+    }
+    if(req.method==='POST' && url==='/v1/classroom/guide') {
+      owner();
+      const input=z.object({memberIds:z.array(z.string().uuid()).min(1).max(200),stepId:z.string().uuid()}).strict().parse(await read());
+      const step=await steps.findOne({stepId:input.stepId,groupId:group.groupId},{projection:{_id:0,stepId:1,seq:1,recordingId:1}});
+      if(!step)throw new Error('404:Step not found.');
+      const targets=await members.find({groupId:group.groupId,role:'student',memberId:{$in:input.memberIds},leftAt:{$exists:false}},{projection:{_id:0,memberId:1}}).toArray();
+      if(!targets.length)throw new Error('404:None of these students are in the group.');
+      const at=Date.now();
+      await db.collection('nudges').insertMany(targets.map(target=>({nudgeId:randomUUID(),groupId:group.groupId,memberId:target.memberId,kind:'guide',stepId:step.stepId,seq:step.seq,recordingId:step.recordingId,at,expiresAt:group.expiresAt})));
+      send(201,{sent:targets.length});return true;
+    }
+    const assistRoute=url.match(/^\/v1\/classroom\/students\/([0-9a-f-]{36})\/(helped|coming)$/i);
+    if(req.method==='POST' && assistRoute) {
+      owner();
+      const at=Date.now();
+      const update=assistRoute[2]==='helped'?{$set:{helpedAt:at},$unset:{helpRequestedAt:''}}:{$set:{assistantComingAt:at}};
+      const result=await members.updateOne({groupId:group.groupId,memberId:assistRoute[1],role:'student'},update);
+      if(!result.matchedCount)throw new Error('404:Student not found in this group.');
+      if(assistRoute[2]==='coming')await db.collection('nudges').insertOne({nudgeId:randomUUID(),groupId:group.groupId,memberId:assistRoute[1],kind:'coming',at,expiresAt:group.expiresAt});
+      send(200,{ok:true,at});return true;
+    }
+    if(req.method==='POST' && url==='/v1/classroom/explained') {
+      owner();
+      const input=z.object({stepId:z.string().uuid()}).strict().parse(await read());
+      if(!await steps.findOne({stepId:input.stepId,groupId:group.groupId},{projection:{_id:1}}))throw new Error('404:Step not found.');
+      const at=Date.now();
+      await groups.updateOne({groupId:group.groupId},{$set:{[`explainedSteps.${input.stepId}`]:at}});
+      send(200,{ok:true,at});return true;
+    }
+    if(req.method==='POST' && url==='/v1/help') {
+      if(member.role!=='student')throw new Error('403:Only students can ask for help.');
+      const input=z.object({cancel:z.boolean().default(false)}).strict().parse(await read());
+      const at=Date.now();
+      await members.updateOne({_id:member._id},input.cancel?{$unset:{helpRequestedAt:''}}:{$set:{helpRequestedAt:at}});
+      send(200,{ok:true,requested:!input.cancel,at});return true;
+    }
+    if(req.method==='GET' && url==='/v1/inbox') {
+      const since=Math.max(0,Number(new URL(req.url||'/','http://local').searchParams.get('since'))||0);
+      const [announcements,nudges]=await Promise.all([
+        db.collection('announcements').find({groupId:group.groupId,at:{$gt:since}},{projection:{_id:0,announcementId:1,text:1,at:1}}).sort({at:1}).limit(20).toArray(),
+        member.role==='student'?db.collection('nudges').find({groupId:group.groupId,memberId:member.memberId,at:{$gt:since}},{projection:{_id:0,nudgeId:1,kind:1,stepId:1,seq:1,recordingId:1,at:1}}).sort({at:1}).limit(20).toArray():[],
+      ]);
+      send(200,{now:Date.now(),announcements,nudges,helpRequestedAt:member.helpRequestedAt??null});return true;
+    }
     if(req.method==='POST' && url==='/v1/group/close') {owner();await groups.updateOne({groupId:group.groupId},{$set:{active:false}});send(200,{ok:true});return true;}
     if(req.method==='POST' && url==='/v1/group/settings') {owner();const input=groupSettingsSchema.parse(await read());await groups.updateOne({groupId:group.groupId},{$set:input});send(200,input);return true;}
     const studentLimitRoute=url.match(/^\/v1\/group\/students\/([0-9a-f-]+)\/prompt-limit$/i);
