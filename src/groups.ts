@@ -9,7 +9,7 @@ import { redactDeep, redactText } from './redact.js';
 const deviceSchema=z.object({deviceId:z.string().uuid(),localIps:z.array(z.ipv4()).max(8)}).strict();
 const text = z.string().trim().min(1).max(120);
 const promptLimitSchema=z.number().int().min(0).max(1000);
-const groupSettingsSchema=z.object({askEnabled:z.boolean().optional(),promptLimit:promptLimitSchema.nullable().optional()}).strict()
+const groupSettingsSchema=z.object({askEnabled:z.boolean().optional(),promptLimit:promptLimitSchema.nullable().optional(),stuckMinutes:z.number().int().min(1).max(60).optional()}).strict()
   .refine(settings=>Object.keys(settings).length>0);
 const studentLimitSchema=z.object({promptLimit:promptLimitSchema.nullable()}).strict();
 const target = z.object({ automationId:z.string().max(300), name:z.string().max(300), controlType:z.string().max(80) }).strict();
@@ -125,7 +125,7 @@ export async function groupRoute(req:IncomingMessage,res:ServerResponse,db:Db|un
     const owner=()=>{if(member.role!=='assistant') throw new Error('403:Only assistants can record.');};
     const promptUsage={used:member.promptsUsed??0,limit:member.promptLimitOverride??group.promptLimit??null};
     if(req.method==='GET' && url==='/v1/group') {
-      send(200,{group:{groupId:group.groupId,name:group.name,code:group.code,askEnabled:group.askEnabled!==false,promptLimit:group.promptLimit??null},role:member.role,name:member.name,promptUsage,
+      send(200,{group:{groupId:group.groupId,name:group.name,code:group.code,askEnabled:group.askEnabled!==false,promptLimit:group.promptLimit??null,stuckMinutes:group.stuckMinutes??null},role:member.role,name:member.name,promptUsage,
         members:await members.find({groupId:group.groupId,leftAt:{$exists:false},expiresAt:{$gt:new Date()}},{projection:{_id:0,name:1,role:1,memberId:1,...(member.role==='assistant'?{device:1,peerIp:1,joinedAt:1,promptsUsed:1,promptLimitOverride:1,guideProgress:1}:{})}}).toArray(),
         recordings:await recordings.find({groupId:group.groupId},{projection:{_id:0}}).sort({createdAt:-1}).limit(50).toArray()}); return true;
     }
@@ -138,10 +138,10 @@ export async function groupRoute(req:IncomingMessage,res:ServerResponse,db:Db|un
       const [roster,acks,questions,announcements]=await Promise.all([
         members.find({groupId:group.groupId,role:'student',expiresAt:{$gt:new Date()}},{projection:{_id:0,memberId:1,name:1,device:1,peerIp:1,joinedAt:1,leftAt:1,promptsUsed:1,promptLimitOverride:1,guideProgress:1,helpRequestedAt:1,helpedAt:1,assistantComingAt:1}}).toArray(),
         stepIds.length?db.collection('guideAcks').find({groupId:group.groupId,stepId:{$in:stepIds}},{projection:{_id:0,memberId:1,stepId:1,at:1,resolved:1,interaction:1,blockedBy:1}}).sort({at:1}).limit(20000).toArray():[],
-        db.collection('questions').find({groupId:group.groupId},{projection:{_id:0,memberId:1,name:1,stepId:1,question:1,answer:1,answerMode:1,at:1}}).sort({at:-1}).limit(500).toArray(),
+        db.collection('questions').find({groupId:group.groupId,refunded:{$ne:true}},{projection:{_id:0,memberId:1,name:1,stepId:1,contextStepId:1,activeProcess:1,question:1,answer:1,answerMode:1,source:1,at:1,answeredAt:1}}).sort({at:-1}).limit(500).toArray(),
         db.collection('announcements').find({groupId:group.groupId},{projection:{_id:0,announcementId:1,text:1,at:1}}).sort({at:-1}).limit(20).toArray(),
       ]);
-      send(200,{now:Date.now(),group:{groupId:group.groupId,name:group.name,askEnabled:group.askEnabled!==false,promptLimit:group.promptLimit??null,explainedSteps:group.explainedSteps??{}},
+      send(200,{now:Date.now(),group:{groupId:group.groupId,name:group.name,askEnabled:group.askEnabled!==false,promptLimit:group.promptLimit??null,stuckMinutes:group.stuckMinutes??null,explainedSteps:group.explainedSteps??{}},
         recording:recording??null,students:roster,acks,questions,announcements});
       return true;
     }
@@ -290,7 +290,8 @@ export async function groupRoute(req:IncomingMessage,res:ServerResponse,db:Db|un
           promptUsage.used=usage.promptsUsed;
           promptUsage.limit=usage.promptLimitOverride??group.promptLimit??null;
         }
-        await db.collection('questions').insertOne({questionId,groupId:group.groupId,memberId:member.memberId,name:member.name,device:member.device||null,peerIp:member.peerIp||null,question:input.question,at:Date.now(),expiresAt:group.expiresAt});
+        const context=input.currentStepId?all.find(s=>s.stepId===input.currentStepId):undefined;
+        await db.collection('questions').insertOne({questionId,groupId:group.groupId,memberId:member.memberId,name:member.name,device:member.device||null,peerIp:member.peerIp||null,question:input.question,contextStepId:context?.stepId??null,contextSeq:context?.seq??null,activeProcess:redactText(input.activeProcess).slice(0,120)||null,at:Date.now(),expiresAt:group.expiresAt});
       }
       const isLauncher=(p:string)=>/^(searchhost|searchapp|startmenuexperiencehost|shellexperiencehost|explorer)$/i.test(p||'');
       const activeProc=(input.activeProcess||'').toLowerCase();
