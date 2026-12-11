@@ -136,7 +136,7 @@ export async function groupRoute(req:IncomingMessage,res:ServerResponse,db:Db|un
       const recording=await recordings.findOne({groupId:group.groupId,...(wanted&&/^[0-9a-f-]{36}$/i.test(wanted)?{recordingId:wanted}:{nextSeq:{$gt:0}})},{sort:{createdAt:-1},projection:{_id:0,expiresAt:0,groupId:0}});
       const stepIds=recording?(await steps.find({recordingId:recording.recordingId,groupId:group.groupId},{projection:{_id:0,stepId:1}}).toArray()).map(row=>row.stepId):[];
       const [roster,acks,questions,announcements]=await Promise.all([
-        members.find({groupId:group.groupId,role:'student',expiresAt:{$gt:new Date()}},{projection:{_id:0,memberId:1,name:1,device:1,peerIp:1,joinedAt:1,leftAt:1,promptsUsed:1,promptLimitOverride:1,guideProgress:1,helpRequestedAt:1,helpedAt:1,assistantComingAt:1}}).toArray(),
+        members.find({groupId:group.groupId,role:'student',expiresAt:{$gt:new Date()}},{projection:{_id:0,memberId:1,name:1,device:1,peerIp:1,joinedAt:1,leftAt:1,promptsUsed:1,promptLimitOverride:1,guideProgress:1,helpRequestedAt:1,helpedAt:1,assistantComingAt:1,lastActiveAt:1,followAt:1}}).toArray(),
         stepIds.length?db.collection('guideAcks').find({groupId:group.groupId,stepId:{$in:stepIds}},{projection:{_id:0,memberId:1,stepId:1,at:1,resolved:1,interaction:1,blockedBy:1}}).sort({at:1}).limit(20000).toArray():[],
         db.collection('questions').find({groupId:group.groupId,refunded:{$ne:true}},{projection:{_id:0,memberId:1,name:1,stepId:1,contextStepId:1,activeProcess:1,question:1,answer:1,answerMode:1,source:1,at:1,answeredAt:1}}).sort({at:-1}).limit(500).toArray(),
         db.collection('announcements').find({groupId:group.groupId},{projection:{_id:0,announcementId:1,text:1,at:1}}).sort({at:-1}).limit(20).toArray(),
@@ -180,6 +180,19 @@ export async function groupRoute(req:IncomingMessage,res:ServerResponse,db:Db|un
       const at=Date.now();
       await groups.updateOne({groupId:group.groupId},{$set:{[`explainedSteps.${input.stepId}`]:at}});
       send(200,{ok:true,at});return true;
+    }
+    if(req.method==='POST' && url==='/v1/follow') {
+      // Students report which recorded steps they completed on their own. Only step ids and times are sent.
+      if(member.role!=='student')throw new Error('403:Only students report progress.');
+      const input=z.object({recordingId:z.string().uuid(),steps:z.array(z.object({stepId:z.string().uuid(),at:z.number().finite()}).strict()).max(50),activeAt:z.number().finite().nullable().optional(),clientNow:z.number().finite()}).strict().parse(await read());
+      const now=Date.now(),skew=now-input.clientNow,clamp=(at:number)=>Math.min(now,Math.max(now-6*3600000,at+skew));
+      const recording=await recordings.findOne({recordingId:input.recordingId,groupId:group.groupId},{projection:{_id:0,recordingId:1}});
+      if(!recording)throw new Error('404:Recording not found in this group.');
+      const known=input.steps.length?new Set((await steps.find({recordingId:input.recordingId,stepId:{$in:input.steps.map(s=>s.stepId)}},{projection:{_id:0,stepId:1}}).toArray()).map(s=>s.stepId)):new Set<string>();
+      const rows=input.steps.filter(s=>known.has(s.stepId)).map(s=>({cmdId:randomUUID(),stepId:s.stepId,resolved:true,strategy:'follow',interaction:'followed',groupId:group.groupId,memberId:member.memberId,at:clamp(s.at),expiresAt:group.expiresAt}));
+      if(rows.length)await db.collection('guideAcks').insertMany(rows);
+      await members.updateOne({_id:member._id},{$set:{followAt:now,...(input.activeAt?{lastActiveAt:clamp(input.activeAt)}:{})}});
+      send(200,{ok:true,saved:rows.length});return true;
     }
     if(req.method==='POST' && url==='/v1/help') {
       if(member.role!=='student')throw new Error('403:Only students can ask for help.');
