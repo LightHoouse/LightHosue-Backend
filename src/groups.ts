@@ -9,7 +9,7 @@ import { redactDeep, redactText } from './redact.js';
 const deviceSchema=z.object({deviceId:z.string().uuid(),localIps:z.array(z.ipv4()).max(8)}).strict();
 const text = z.string().trim().min(1).max(120);
 const promptLimitSchema=z.number().int().min(0).max(1000);
-const groupSettingsSchema=z.object({askEnabled:z.boolean().optional(),promptLimit:promptLimitSchema.nullable().optional(),stuckMinutes:z.number().int().min(1).max(60).optional(),partGapSeconds:z.number().int().min(10).max(900).optional()}).strict()
+const groupSettingsSchema=z.object({askEnabled:z.boolean().optional(),promptLimit:promptLimitSchema.nullable().optional(),stuckMinutes:z.number().int().min(1).max(60).optional()}).strict()
   .refine(settings=>Object.keys(settings).length>0);
 const studentLimitSchema=z.object({promptLimit:promptLimitSchema.nullable()}).strict();
 const target = z.object({ automationId:z.string().max(300), name:z.string().max(300), controlType:z.string().max(80) }).strict();
@@ -125,7 +125,7 @@ export async function groupRoute(req:IncomingMessage,res:ServerResponse,db:Db|un
     const owner=()=>{if(member.role!=='assistant') throw new Error('403:Only assistants can record.');};
     const promptUsage={used:member.promptsUsed??0,limit:member.promptLimitOverride??group.promptLimit??null};
     if(req.method==='GET' && url==='/v1/group') {
-      send(200,{group:{groupId:group.groupId,name:group.name,code:group.code,askEnabled:group.askEnabled!==false,promptLimit:group.promptLimit??null,stuckMinutes:group.stuckMinutes??null,partGapSeconds:group.partGapSeconds??null},role:member.role,name:member.name,promptUsage,
+      send(200,{group:{groupId:group.groupId,name:group.name,code:group.code,askEnabled:group.askEnabled!==false,promptLimit:group.promptLimit??null,stuckMinutes:group.stuckMinutes??null},role:member.role,name:member.name,promptUsage,
         members:await members.find({groupId:group.groupId,leftAt:{$exists:false},expiresAt:{$gt:new Date()}},{projection:{_id:0,name:1,role:1,memberId:1,...(member.role==='assistant'?{device:1,peerIp:1,joinedAt:1,promptsUsed:1,promptLimitOverride:1,guideProgress:1}:{})}}).toArray(),
         recordings:await recordings.find({groupId:group.groupId},{projection:{_id:0}}).sort({createdAt:-1}).limit(50).toArray()}); return true;
     }
@@ -141,7 +141,7 @@ export async function groupRoute(req:IncomingMessage,res:ServerResponse,db:Db|un
         db.collection('questions').find({groupId:group.groupId,refunded:{$ne:true}},{projection:{_id:0,memberId:1,name:1,stepId:1,contextStepId:1,activeProcess:1,question:1,answer:1,answerMode:1,source:1,at:1,answeredAt:1}}).sort({at:-1}).limit(500).toArray(),
         db.collection('announcements').find({groupId:group.groupId},{projection:{_id:0,announcementId:1,text:1,at:1}}).sort({at:-1}).limit(20).toArray(),
       ]);
-      send(200,{now:Date.now(),group:{groupId:group.groupId,name:group.name,askEnabled:group.askEnabled!==false,promptLimit:group.promptLimit??null,stuckMinutes:group.stuckMinutes??null,partGapSeconds:group.partGapSeconds??null,explainedSteps:group.explainedSteps??{}},
+      send(200,{now:Date.now(),group:{groupId:group.groupId,name:group.name,askEnabled:group.askEnabled!==false,promptLimit:group.promptLimit??null,stuckMinutes:group.stuckMinutes??null,explainedSteps:group.explainedSteps??{}},
         recording:recording??null,students:roster,acks,questions,announcements});
       return true;
     }
@@ -213,31 +213,11 @@ export async function groupRoute(req:IncomingMessage,res:ServerResponse,db:Db|un
       const recording={recordingId:randomUUID(),groupId:group.groupId,name:input.name,process:input.process,status:'recording',createdAt:Date.now(),expiresAt:group.expiresAt};
       await recordings.insertOne(recording);send(201,recording);return true;
     }
-    const partRoute=url.match(/^\/v1\/recordings\/([0-9a-f-]{36})\/parts\/(split|merge|rename)$/i);
-    if(req.method==='POST' && partRoute) {
-      owner();
-      const recording=await recordings.findOne({recordingId:partRoute[1],groupId:group.groupId},{projection:{_id:0,recordingId:1,status:1}});
-      if(!recording)throw new Error('404:Recording not found in this group.');
-      const input=z.object({stepId:z.string().uuid().optional(),name:z.string().trim().max(80).optional(),after:z.number().finite().optional()}).strict().parse(await read());
-      if(partRoute[2]==='split'&&!input.stepId){
-        if(recording.status!=='recording')throw new Error('409:Start or resume recording to begin a new part.');
-        await recordings.updateOne({recordingId:recording.recordingId},{$set:{splitPending:input.after??0}});
-        send(200,{ok:true,pending:true});return true;
-      }
-      if(!input.stepId)throw new Error('400:Choose a step.');
-      if(!await steps.findOne({recordingId:recording.recordingId,stepId:input.stepId},{projection:{_id:1}}))throw new Error('404:Step not found in this recording.');
-      const key='partMarks.'+input.stepId;
-      const update=partRoute[2]==='split'?{$set:{[key+'.split']:true},$unset:{[key+'.merge']:''}}
-        :partRoute[2]==='merge'?{$set:{[key+'.merge']:true},$unset:{[key+'.split']:'',[key+'.name']:''}}
-        :input.name?{$set:{[key+'.name']:redactText(input.name)}}:{$unset:{[key+'.name']:''}};
-      await recordings.updateOne({recordingId:recording.recordingId},update);
-      send(200,{ok:true});return true;
-    }
     const match=url.match(/^\/v1\/recordings\/([\w-]+)\/(steps(?:\/batch)?|stop)$/);
     if(match) {
       const recording=await recordings.findOne({recordingId:match[1],groupId:group.groupId});
       if(!recording) throw new Error('404:Recording not found in this group.');
-      if(req.method==='POST' && match[2]==='stop') {owner();await recordings.updateOne({recordingId:match[1]},{$set:{status:'ready'},$unset:{splitPending:''}});send(200,{ok:true});return true;}
+      if(req.method==='POST' && match[2]==='stop') {owner();await recordings.updateOne({recordingId:match[1]},{$set:{status:'ready'}});send(200,{ok:true});return true;}
       if(req.method==='POST' && (match[2]==='steps'||match[2]==='steps/batch')) {
         owner();
         const body=await read();
@@ -267,7 +247,6 @@ export async function groupRoute(req:IncomingMessage,res:ServerResponse,db:Db|un
           const document={...step,contract:recordContract(step,member.memberId,previous?.stepId||null)};
           try{await steps.insertOne(document);if(previous)await steps.updateOne({stepId:previous.stepId},{$set:{'contract.nextStepId':step.stepId}});}catch(error){const duplicate=await steps.findOne({recordingId:match[1],eventId:input.eventId});if(duplicate){saved.push({stepId:duplicate.stepId,status:200});continue;}throw error;}
           saved.push({stepId:step.stepId,status:201});
-          await recordings.updateOne({recordingId:match[1],splitPending:{$lte:step.timestamp}},{$unset:{splitPending:''},$set:{[`partMarks.${step.stepId}.split`]:true}});
         }
         if(batch)send(200,{steps:saved.map(({stepId})=>({stepId}))});
         else send(saved[0].status,{stepId:saved[0].stepId});
