@@ -4,6 +4,7 @@ import type { Db } from 'mongodb';
 import { z } from 'zod';
 import { recordContract } from './record-contract.js';
 import { readEvents } from './ndjson.js';
+import { redactDeep, redactText } from './redact.js';
 
 const deviceSchema=z.object({deviceId:z.string().uuid(),localIps:z.array(z.ipv4()).max(8)}).strict();
 const text = z.string().trim().min(1).max(120);
@@ -221,7 +222,7 @@ export async function groupRoute(req:IncomingMessage,res:ServerResponse,db:Db|un
         owner();
         const body=await read();
         const batch=match[2]==='steps/batch';
-        const entries=batch?batchUploadSchema.parse(body).steps:[recordingUploadSchema.parse(body)];
+        const entries=(batch?batchUploadSchema.parse(body).steps:[recordingUploadSchema.parse(body)]).map(entry=>redactDeep(entry));
         const saved:{stepId:string;status:number}[]=[];
         for(const input of entries){
           if('postState' in input){
@@ -301,7 +302,7 @@ export async function groupRoute(req:IncomingMessage,res:ServerResponse,db:Db|un
       let explanation='',source='recording',answerMode='guide';
       if(input.question.trim() && process.env.LAB_AI_URL) {
         let response;
-        try{response=await fetch(`${process.env.LAB_AI_URL}/guide${input.stream?'/stream':''}`,{method:'POST',headers:{'content-type':'application/json',authorization:`Bearer ${process.env.LAB_AI_TOKEN || ''}`},body:JSON.stringify({question:input.question,history:input.history,currentStepId:input.currentStepId&&all.some(s=>s.stepId===input.currentStepId)?input.currentStepId:undefined,visibleNames:input.visibleNames,visibleElements:input.visibleElements,activeProcess:input.activeProcess,steps:all.map(summarizeStepForAI)}),signal:AbortSignal.timeout(60000)});}catch{throw new Error('503:Could not reach AI service. Please try again shortly.');}
+        try{response=await fetch(`${process.env.LAB_AI_URL}/guide${input.stream?'/stream':''}`,{method:'POST',headers:{'content-type':'application/json',authorization:`Bearer ${process.env.LAB_AI_TOKEN || ''}`},body:JSON.stringify({question:input.question,history:input.history,currentStepId:input.currentStepId&&all.some(s=>s.stepId===input.currentStepId)?input.currentStepId:undefined,visibleNames:input.visibleNames.map(redactText),visibleElements:redactDeep(input.visibleElements),activeProcess:input.activeProcess,steps:all.map(summarizeStepForAI)}),signal:AbortSignal.timeout(60000)});}catch{throw new Error('503:Could not reach AI service. Please try again shortly.');}
         if(!response.ok)throw new Error('503:AI is currently unavailable. Try again or use Next step.');
         if(input.stream){
           let finished=false,selectionReceived=false;selected=undefined;
