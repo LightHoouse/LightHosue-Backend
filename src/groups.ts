@@ -207,7 +207,7 @@ export async function groupRoute(req:IncomingMessage,res:ServerResponse,db:Db|un
         db.collection('announcements').find({groupId:group.groupId,at:{$gt:since}},{projection:{_id:0,announcementId:1,text:1,at:1}}).sort({at:1}).limit(20).toArray(),
         member.role==='student'?db.collection('nudges').find({groupId:group.groupId,memberId:member.memberId,at:{$gt:since}},{projection:{_id:0,nudgeId:1,kind:1,stepId:1,seq:1,recordingId:1,at:1}}).sort({at:1}).limit(20).toArray():[],
       ]);
-      send(200,{now:Date.now(),announcements,nudges,helpRequestedAt:member.helpRequestedAt??null});return true;
+      send(200,{now:Date.now(),announcements,nudges,helpRequestedAt:member.helpRequestedAt??null,examLock:group.askEnabled===false});return true;
     }
     if(req.method==='POST' && url==='/v1/group/close') {owner();await groups.updateOne({groupId:group.groupId},{$set:{active:false}});send(200,{ok:true});return true;}
     if(req.method==='POST' && url==='/v1/group/settings') {owner();const input=groupSettingsSchema.parse(await read());await groups.updateOne({groupId:group.groupId},{$set:input});send(200,input);return true;}
@@ -279,7 +279,8 @@ export async function groupRoute(req:IncomingMessage,res:ServerResponse,db:Db|un
     }
     if(req.method==='POST' && url==='/v1/guide') {
       const input=z.object({history:z.array(z.object({role:z.enum(['user','assistant']),content:z.string().max(4000)}).strict()).max(8).default([]),currentStepId:z.string().uuid().optional(),stream:z.boolean().default(false),recordingId:z.string().uuid().optional(),question:z.string().max(1000).default(''),afterSeq:z.number().int().min(0).default(0),visibleNames:z.array(z.string().max(300)).max(100).default([]),visibleElements:z.array(z.object({automationId:z.string().max(300),role:z.string().max(80),name:z.string().max(300),enabled:z.boolean(),selected:z.boolean().nullable(),checkedValue:z.boolean().nullable(),expanded:z.boolean().nullable(),boundsNorm:z.tuple([z.number().min(0).max(1),z.number().min(0).max(1),z.number().min(0).max(1),z.number().min(0).max(1)]).nullable().optional()}).strict()).max(100).default([]),activeProcess:z.string().max(120).default('')}).parse(await read());
-      if(group.askEnabled===false&&member.role==='student'&&input.question.trim())throw new Error('403:The assistant has disabled help for this session.');
+      // Exam Lock: during graded work Lighthouse gives students no answers and no guidance at all.
+      if(group.askEnabled===false&&member.role==='student')throw new Error('423:Exam Lock is on. Lighthouse is paused until your lab assistant turns it off.');
       const questionId=input.question.trim()?randomUUID():undefined;
       const recording=await recordings.findOne({...(input.recordingId?{recordingId:input.recordingId}:{nextSeq:{$gt:0}}),groupId:group.groupId},{sort:{createdAt:-1}});
       if(!recording) throw new Error('404:No recording found in this group.');

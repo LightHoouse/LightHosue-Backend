@@ -90,7 +90,9 @@ test('real Mongo group ownership, recording, guidance isolation and closure',asy
   }finally{releaseStream();if(previousAI===undefined)delete process.env.LAB_AI_URL;else process.env.LAB_AI_URL=previousAI;await new Promise<void>(resolve=>ai.close(()=>resolve()));}
   assert.equal((await call('/v1/group/settings',{askEnabled:false},s.data.token)).status,403);
   await call('/v1/group/settings',{askEnabled:false},a.data.token);
-  assert.equal((await call('/v1/guide',{question:'Simpan'},s.data.token)).status,403);
+  // Exam Lock blocks questions and step-by-step guidance alike.
+  assert.equal((await call('/v1/guide',{question:'Simpan'},s.data.token)).status,423);
+  assert.equal((await call('/v1/guide',{question:''},s.data.token)).status,423);
    await call('/v1/group/settings',{askEnabled:true},a.data.token);
    assert.equal((await call('/v1/guide',{recordingId:r.data.recordingId,question:'Unrelated'},s.data.token)).status,404);
    const numericShortcut={...step,eventId:randomUUID(),event:'keypress',key:'1',button:'left',modifiers:['Meta']};
