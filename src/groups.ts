@@ -5,6 +5,23 @@ import { z } from 'zod';
 import { recordContract } from './record-contract.js';
 import { readEvents } from './ndjson.js';
 import { redactDeep, redactText } from './redact.js';
+import { allowedMqttUrl, signMqttToken, topicId } from './safety.js';
+
+export type GroupPublisher = (topic: string, payload: unknown, retain?: boolean) => void;
+const compactState=(st:any)=>st?{...st,elements:Array.isArray(st.elements)?st.elements.map((e:any)=>({automationId:e.automationId,role:e.role,name:e.name,enabled:e.enabled,selected:e.selected,checkedValue:e.checkedValue,expanded:e.expanded})):[]}:null;
+function compactStep(row:any){
+  const {contract:_contract,_id:_id,...rest}=row;
+  return rest.capture?{...rest,capture:{...rest.capture,preState:compactState(rest.capture.preState),postState:compactState(rest.capture.postState)}}:rest;
+}
+function issueMqtt(groupId:string,memberId:string,memberExpiresAt:Date){
+  const secret=process.env.MQTT_JWT_SECRET||'';
+  const url=allowedMqttUrl(process.env.MQTT_PUBLIC_URL||process.env.MQTT_URL||'');
+  if(secret.length<32||!url||!topicId(groupId)||!topicId(memberId))return null;
+  const remaining=Math.floor((new Date(memberExpiresAt).getTime()-Date.now())/1000);
+  if(remaining<60)return null;
+  const ca=process.env.MQTT_CA_CERT||'';
+  return {url,...signMqttToken(groupId,memberId,secret,Math.min(7200,remaining)),...(ca?{ca}:{})};
+}
 
 const deviceSchema=z.object({deviceId:z.string().uuid(),localIps:z.array(z.ipv4()).max(8)}).strict();
 const text = z.string().trim().min(1).max(120);
@@ -88,7 +105,7 @@ function summarizeStepForAI(s:any){
   const point=Array.isArray(s.pointNorm)&&s.pointNorm.length===2?`pointer at ${Math.round(s.pointNorm[0]*100)}%,${Math.round(s.pointNorm[1]*100)}%`:'';
   return {stepId:s.stepId,seq:s.seq,event:s.event,target:s.target,process:s.window.process,windowTitle:typeof s.window.title==='string'?s.window.title.slice(0,300):'',key:s.key||null,modifiers:s.modifiers||[],activeTools:[...activeSet].slice(0,8),stateChanges:changes.slice(0,12),motionSummary:[describeMotion(s.motion),point].filter(Boolean).join('; ')};
 }
-export async function groupRoute(req:IncomingMessage,res:ServerResponse,db:Db|undefined,read:()=>Promise<unknown>):Promise<boolean> {
+export async function groupRoute(req:IncomingMessage,res:ServerResponse,db:Db|undefined,read:()=>Promise<unknown>,publish?:GroupPublisher):Promise<boolean> {
   const url=(req.url || '').split('?')[0]; if(!url.startsWith('/v1/')) return false;
   const send=(status:number,value:unknown)=>{res.statusCode=status;res.setHeader('content-type','application/json');res.end(JSON.stringify(value));};
   const streamEvent=(event:unknown)=>{if(!res.headersSent){res.setHeader('content-type','application/x-ndjson; charset=utf-8');res.setHeader('cache-control','no-cache, no-transform');res.setHeader('x-accel-buffering','no');res.flushHeaders();}res.write(JSON.stringify(event)+'\n');};
@@ -115,7 +132,8 @@ export async function groupRoute(req:IncomingMessage,res:ServerResponse,db:Db|un
           throw error;
         }
       }
-      send(201,{token,memberId:member.memberId,role:member.role,group:{groupId:group.groupId,name:group.name,code:group.code,promptLimit:group.promptLimit??null}}); return true;
+      const mqtt=!owner?issueMqtt(group.groupId,member.memberId,group.expiresAt):null;
+      send(201,{token,memberId:member.memberId,role:member.role,group:{groupId:group.groupId,name:group.name,code:group.code,promptLimit:group.promptLimit??null},...(mqtt?{mqtt}:{})}); return true;
     }
     const bearer=req.headers.authorization?.startsWith('Bearer ') ? req.headers.authorization.slice(7) : '';
     const member=await members.findOne({tokenHash:hash(bearer),leftAt:{$exists:false},expiresAt:{$gt:new Date()}});
@@ -123,7 +141,17 @@ export async function groupRoute(req:IncomingMessage,res:ServerResponse,db:Db|un
     const group=await groups.findOne({groupId:member.groupId,active:true,expiresAt:{$gt:new Date()}});
     if(!group) throw new Error('410:Group has been closed or expired.');
     const owner=()=>{if(member.role!=='assistant') throw new Error('403:Only assistants can record.');};
+    const emit=(topic:string,payload:unknown,retain=false)=>{if(publish&&topicId(group.groupId))publish(topic,payload,retain);};
+    const emitState=async(override?:{askEnabled?:boolean;closed?:boolean;recording?:{recordingId:string;status:string;nextSeq?:number}|null})=>{
+      if(!publish||!topicId(group.groupId))return;
+      const closed=override?.closed===true;
+      const rec=closed?null:override?.recording!==undefined?override.recording:await recordings.findOne({groupId:group.groupId,nextSeq:{$gt:0}},{sort:{createdAt:-1},projection:{_id:0,recordingId:1,status:1,nextSeq:1}});
+      publish(`lab/${group.groupId}/state`,{askEnabled:closed?false:(override?.askEnabled??group.askEnabled!==false),closed,latestRecordingId:rec?.recordingId??null,recordingStatus:rec?.status??null,nextSeq:Number(rec?.nextSeq??0),at:Date.now()},true);
+    };
     const promptUsage={used:member.promptsUsed??0,limit:member.promptLimitOverride??group.promptLimit??null};
+    if(req.method==='GET' && url==='/v1/mqtt') {
+      send(200,{mqtt:member.role==='student'?issueMqtt(group.groupId,member.memberId,group.expiresAt):null}); return true;
+    }
     if(req.method==='GET' && url==='/v1/group') {
       send(200,{group:{groupId:group.groupId,name:group.name,code:group.code,askEnabled:group.askEnabled!==false,promptLimit:group.promptLimit??null,stuckMinutes:group.stuckMinutes??null},role:member.role,name:member.name,promptUsage,
         members:await members.find({groupId:group.groupId,leftAt:{$exists:false},expiresAt:{$gt:new Date()}},{projection:{_id:0,name:1,role:1,memberId:1,...(member.role==='assistant'?{device:1,peerIp:1,joinedAt:1,promptsUsed:1,promptLimitOverride:1,guideProgress:1}:{})}}).toArray(),
@@ -150,6 +178,7 @@ export async function groupRoute(req:IncomingMessage,res:ServerResponse,db:Db|un
       const input=z.object({text:z.string().trim().min(1).max(500)}).strict().parse(await read());
       const announcement={announcementId:randomUUID(),groupId:group.groupId,text:input.text,at:Date.now(),expiresAt:group.expiresAt};
       await db.collection('announcements').insertOne(announcement);
+      emit(`lab/${group.groupId}/broadcast`,{kind:'announcement',announcement:{announcementId:announcement.announcementId,text:announcement.text,at:announcement.at}});
       send(201,{announcementId:announcement.announcementId,at:announcement.at});return true;
     }
     if(req.method==='POST' && url==='/v1/classroom/guide') {
@@ -160,7 +189,9 @@ export async function groupRoute(req:IncomingMessage,res:ServerResponse,db:Db|un
       const targets=await members.find({groupId:group.groupId,role:'student',memberId:{$in:input.memberIds},leftAt:{$exists:false}},{projection:{_id:0,memberId:1}}).toArray();
       if(!targets.length)throw new Error('404:None of these students are in the group.');
       const at=Date.now();
-      await db.collection('nudges').insertMany(targets.map(target=>({nudgeId:randomUUID(),groupId:group.groupId,memberId:target.memberId,kind:'guide',stepId:step.stepId,seq:step.seq,recordingId:step.recordingId,at,expiresAt:group.expiresAt})));
+      const nudges=targets.map(target=>({nudgeId:randomUUID(),groupId:group.groupId,memberId:target.memberId,kind:'guide',stepId:step.stepId,seq:step.seq,recordingId:step.recordingId,at,expiresAt:group.expiresAt}));
+      await db.collection('nudges').insertMany(nudges);
+      for(const n of nudges)if(topicId(n.memberId))emit(`lab/${group.groupId}/m/${n.memberId}`,{kind:'nudge',nudge:{nudgeId:n.nudgeId,kind:n.kind,stepId:n.stepId,seq:n.seq,recordingId:n.recordingId,at:n.at}});
       send(201,{sent:targets.length});return true;
     }
     const assistRoute=url.match(/^\/v1\/classroom\/students\/([0-9a-f-]{36})\/(helped|coming)$/i);
@@ -170,7 +201,13 @@ export async function groupRoute(req:IncomingMessage,res:ServerResponse,db:Db|un
       const update=assistRoute[2]==='helped'?{$set:{helpedAt:at},$unset:{helpRequestedAt:''}}:{$set:{assistantComingAt:at}};
       const result=await members.updateOne({groupId:group.groupId,memberId:assistRoute[1],role:'student'},update);
       if(!result.matchedCount)throw new Error('404:Student not found in this group.');
-      if(assistRoute[2]==='coming')await db.collection('nudges').insertOne({nudgeId:randomUUID(),groupId:group.groupId,memberId:assistRoute[1],kind:'coming',at,expiresAt:group.expiresAt});
+      if(assistRoute[2]==='coming'){
+        const nudge={nudgeId:randomUUID(),groupId:group.groupId,memberId:assistRoute[1],kind:'coming',at,expiresAt:group.expiresAt};
+        await db.collection('nudges').insertOne(nudge);
+        emit(`lab/${group.groupId}/m/${assistRoute[1]}`,{kind:'nudge',nudge:{nudgeId:nudge.nudgeId,kind:'coming',at}});
+      }else{
+        emit(`lab/${group.groupId}/m/${assistRoute[1]}`,{kind:'helped',at});
+      }
       send(200,{ok:true,at});return true;
     }
     if(req.method==='POST' && url==='/v1/classroom/explained') {
@@ -209,8 +246,8 @@ export async function groupRoute(req:IncomingMessage,res:ServerResponse,db:Db|un
       ]);
       send(200,{now:Date.now(),announcements,nudges,helpRequestedAt:member.helpRequestedAt??null,examLock:group.askEnabled===false});return true;
     }
-    if(req.method==='POST' && url==='/v1/group/close') {owner();await groups.updateOne({groupId:group.groupId},{$set:{active:false}});send(200,{ok:true});return true;}
-    if(req.method==='POST' && url==='/v1/group/settings') {owner();const input=groupSettingsSchema.parse(await read());await groups.updateOne({groupId:group.groupId},{$set:input});send(200,input);return true;}
+    if(req.method==='POST' && url==='/v1/group/close') {owner();await groups.updateOne({groupId:group.groupId},{$set:{active:false}});await emitState({closed:true});send(200,{ok:true});return true;}
+    if(req.method==='POST' && url==='/v1/group/settings') {owner();const input=groupSettingsSchema.parse(await read());await groups.updateOne({groupId:group.groupId},{$set:input});if(input.askEnabled!==undefined)await emitState({askEnabled:input.askEnabled});send(200,input);return true;}
     const studentLimitRoute=url.match(/^\/v1\/group\/students\/([0-9a-f-]+)\/prompt-limit$/i);
     if(req.method==='POST'&&studentLimitRoute){
       owner();
@@ -230,17 +267,21 @@ export async function groupRoute(req:IncomingMessage,res:ServerResponse,db:Db|un
     if(match) {
       const recording=await recordings.findOne({recordingId:match[1],groupId:group.groupId});
       if(!recording) throw new Error('404:Recording not found in this group.');
-      if(req.method==='POST' && match[2]==='stop') {owner();await recordings.updateOne({recordingId:match[1]},{$set:{status:'ready'}});send(200,{ok:true});return true;}
+      if(req.method==='POST' && match[2]==='stop') {owner();await recordings.updateOne({recordingId:match[1]},{$set:{status:'ready'}});await emitState();send(200,{ok:true});return true;}
       if(req.method==='POST' && (match[2]==='steps'||match[2]==='steps/batch')) {
         owner();
         const body=await read();
         const batch=match[2]==='steps/batch';
         const entries=(batch?batchUploadSchema.parse(body).steps:[recordingUploadSchema.parse(body)]).map(entry=>redactDeep(entry));
         const saved:{stepId:string;status:number}[]=[];
+        const publishedSteps:any[]=[];
+        const publishedEnrichments:{eventId:string;postState:any}[]=[];
+        let latestSeq=Number(recording.nextSeq??0);
         for(const input of entries){
           if('postState' in input){
             const applied=await steps.findOneAndUpdate({recordingId:match[1],eventId:input.eventId},{$set:{'capture.postState':input.postState,'contract.context.postState':{...input.postState,urlPattern:null,expectedElements:[]}}},{projection:{stepId:1}});
             if(!applied)throw new Error('409:Initial step not received yet.');
+            publishedEnrichments.push({eventId:input.eventId,postState:input.postState});
             saved.push({stepId:applied.stepId,status:200});continue;
           }
           if(recording.process!=='*' && input.window.process!==recording.process) throw new Error('400:Window does not match recording.');
@@ -249,6 +290,7 @@ export async function groupRoute(req:IncomingMessage,res:ServerResponse,db:Db|un
             if(input.enrichment && input.capture?.postState){
               if(existing.event!==input.event || JSON.stringify(existing.target)!==JSON.stringify(input.target) || existing.timestamp!==input.timestamp)throw new Error('409:Step identity mismatch.');
               await steps.updateOne({stepId:existing.stepId},{$set:{'capture.postState':input.capture.postState,'contract.context.postState':{...input.capture.postState,urlPattern:null,expectedElements:[]}}});
+              publishedEnrichments.push({eventId:input.eventId,postState:input.capture.postState});
             }
             saved.push({stepId:existing.stepId,status:200});continue;
           }
@@ -259,21 +301,27 @@ export async function groupRoute(req:IncomingMessage,res:ServerResponse,db:Db|un
           const previous=await steps.findOne({recordingId:match[1],seq:next.nextSeq-1});
           const document={...step,contract:recordContract(step,member.memberId,previous?.stepId||null)};
           try{await steps.insertOne(document);if(previous)await steps.updateOne({stepId:previous.stepId},{$set:{'contract.nextStepId':step.stepId}});}catch(error){const duplicate=await steps.findOne({recordingId:match[1],eventId:input.eventId});if(duplicate){saved.push({stepId:duplicate.stepId,status:200});continue;}throw error;}
+          latestSeq=Math.max(latestSeq,Number(next.nextSeq));
+          publishedSteps.push(compactStep(document));
           saved.push({stepId:step.stepId,status:201});
         }
+        if(group.askEnabled!==false){
+          for(const s of publishedSteps)emit(`lab/${group.groupId}/steps`,{kind:'step',step:s});
+          for(const e of publishedEnrichments)emit(`lab/${group.groupId}/steps`,{kind:'enrichment',recordingId:match[1],eventId:e.eventId,postState:compactState(e.postState)});
+        }
+        if(publishedSteps.length)await emitState();
         if(batch)send(200,{steps:saved.map(({stepId})=>({stepId}))});
         else send(saved[0].status,{stepId:saved[0].stepId});
         return true;
       }
       if(req.method==='GET' && match[2]==='steps') {
-        const compact=(req.url||'').includes('compact=1');
-        const rows=await steps.find({recordingId:match[1],groupId:group.groupId},{projection:compact?{_id:0,contract:0}:{_id:0}}).sort({seq:1,timestamp:1}).toArray();
-        if(compact){
-          const stripState=(st:any)=>st?{...st,elements:Array.isArray(st.elements)?st.elements.map((e:any)=>({automationId:e.automationId,role:e.role,name:e.name,enabled:e.enabled,selected:e.selected,checkedValue:e.checkedValue,expanded:e.expanded})):[]}:null;
-          send(200,{steps:rows.map((r:any)=>r.capture?{...r,capture:{...r.capture,preState:stripState(r.capture.preState),postState:stripState(r.capture.postState)}}:r)});
-        }else{
-          send(200,{steps:rows});
-        }
+        if(group.askEnabled===false&&member.role==='student')throw new Error('423:Exam Lock is on. Lighthouse is paused until your lab assistant turns it off.');
+        const params=new URL(req.url||'/','http://local').searchParams;
+        const compact=params.get('compact')==='1';
+        const rawAfter=params.get('afterSeq');
+        const afterSeq=rawAfter!==null&&/^\d+$/.test(rawAfter)?Number(rawAfter):0;
+        const rows=await steps.find({recordingId:match[1],groupId:group.groupId,...(afterSeq>0?{seq:{$gt:afterSeq}}:{})},{projection:compact?{_id:0,contract:0}:{_id:0}}).sort({seq:1,timestamp:1}).toArray();
+        send(200,{steps:compact?rows.map(compactStep):rows});
         return true;
       }
     }
@@ -348,9 +396,7 @@ export async function groupRoute(req:IncomingMessage,res:ServerResponse,db:Db|un
       if(answerMode!=='guide'){const command={cmdId:randomUUID(),source,answerMode,explanation,total:all.length,promptUsage};if(input.stream){streamEvent({type:'result',command});res.end();}else send(200,command);return true;}
       if(!selected){send(200,{done:true});return true;}
       const verbs:Record<string,string>={click:'Click',doubleClick:'Double-click',rightClick:'Right-click',scroll:'Scroll',dragDrop:'Drag on',keypress:'Use shortcut on',type:'Type into'};
-      const compactState=(st:any)=>st?{...st,elements:Array.isArray(st.elements)?st.elements.map((e:any)=>({automationId:e.automationId,role:e.role,name:e.name,enabled:e.enabled,selected:e.selected,checkedValue:e.checkedValue,expanded:e.expanded})):[]}:null;
-      const {contract:_contract,...stepForClient}=selected;
-      if(stepForClient.capture){stepForClient.capture={...stepForClient.capture,preState:compactState(stepForClient.capture.preState),postState:compactState(stepForClient.capture.postState)};}
+      const stepForClient=compactStep(selected);
       const command={cmdId:randomUUID(),source,explanation,mode:'guide',step:stepForClient,say:`${verbs[selected.event]} ${selected.target.name || selected.target.automationId || selected.target.controlType}${selected.event==='scroll' ? ' '+(selected.direction==='up'?'up':'down'):''}.`,total:all.length,promptUsage};if(input.stream){streamEvent({type:'result',command});res.end();}else send(200,command);return true;
     }
     if(req.method==='POST' && url==='/v1/ack') {

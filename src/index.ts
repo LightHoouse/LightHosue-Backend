@@ -28,10 +28,17 @@ mqttClient?.on("connect", () => { console.log(JSON.stringify({ level:"info", mes
 mqttClient?.on("message", async (_topic, payload) => { try { await save("acks", JSON.parse(payload.toString())); } catch (error) { console.error(JSON.stringify({ level:"error", message:"ack_store_failed", error:String(error) })); } });
 mqttClient?.on("error", error => console.error(JSON.stringify({ level:"error", message:"mqtt_error", error:error.message })));
 
+function publishGroup(topic: string, payload: unknown, retain = false) {
+  if (!mqttClient?.connected) return;
+  mqttClient.publish(topic, JSON.stringify(payload), { qos: 1, retain }, error => {
+    if (error) console.error(JSON.stringify({ level:"error", message:"mqtt_publish_failed", error:error.message }));
+  });
+}
+
 const server = createServer(async (req, res) => {
   try {
     if (req.method === "GET" && req.url === "/health") { respond(res, 200, { ok:true, service:"lighthouse-backend", mqtt:Boolean(mqttClient?.connected), mongo:Boolean(db) }); return; }
-    if(await groupRoute(req,res,db,()=>jsonBody(req))) return;
+    if(await groupRoute(req,res,db,()=>jsonBody(req),publishGroup)) return;
     if (!authorized(req.headers.authorization, process.env.API_TOKEN)) { respond(res, 401, {error:"unauthorized"}); return; }
     if (req.method === "GET" && req.url === "/health/detailed") { const checks = { mongo: Boolean(db), mqtt: Boolean(mqttClient?.connected), ai: false }; try { checks.ai = (await fetch(`${aiUrl}/healthz`, { signal: AbortSignal.timeout(1500) })).ok; } catch {} respond(res, checks.mongo && checks.mqtt ? 200 : 503, { status: Object.values(checks).every(Boolean) ? "ok" : "degraded", checks }); return; }
     if (req.method === "POST" && req.url === "/snapshots") { const snapshot = redact(await jsonBody(req)) as Record<string, unknown>; await save("snapshots", snapshot); respond(res, 201, { stored:true }); return; }
