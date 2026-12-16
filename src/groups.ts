@@ -123,7 +123,7 @@ export async function groupRoute(req:IncomingMessage,res:ServerResponse,db:Db|un
       const token=randomBytes(32).toString('base64url');
       const sessionFields={name:input.name,tokenHash:hash(token),device:input.device||null,peerIp:req.socket.remoteAddress||null,joinedAt:Date.now()};
       const joinKey=!owner&&input.device?hash(group.groupId+':'+input.device.deviceId):undefined;
-      const returning=joinKey?await members.findOneAndUpdate({joinKey,leftAt:{$exists:true}},{$set:sessionFields,$unset:{leftAt:''}},{returnDocument:'after'}):null;
+      const returning=joinKey?await members.findOneAndUpdate({joinKey},{$set:sessionFields,$unset:{leftAt:''}},{returnDocument:'after'}):null;
       const member=returning??{...sessionFields,memberId:randomUUID(),groupId:group.groupId,role:owner?'assistant':'student',
         ...(joinKey?{joinKey}:{}),promptsUsed:0,expiresAt:group.expiresAt};
       if(!returning){
