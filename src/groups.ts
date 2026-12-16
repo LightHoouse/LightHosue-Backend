@@ -38,7 +38,7 @@ const browserOrigin=z.string().max(500).nullish().transform(value=>{
   }catch{return null;}
 });
 const observedElement=z.object({automationId:z.string().max(300),role:z.string().max(80),name:z.string().max(300),enabled:z.boolean(),selected:z.boolean().nullable(),checkedValue:z.boolean().nullable(),expanded:z.boolean().nullable(),boundsNorm:z.tuple([z.number().min(0).max(1),z.number().min(0).max(1),z.number().min(0).max(1),z.number().min(0).max(1)]).nullable().optional()}).strict();
-const observedState=z.object({windowTitle:z.string().max(512),visibleNames:z.array(z.string().max(300)).max(100),elements:z.array(observedElement).max(100),observedAt:z.number().finite()}).strict();
+const observedState=z.object({windowTitle:z.string().max(512),visibleNames:z.array(z.string().max(300)).max(350),elements:z.array(observedElement).max(350),observedAt:z.number().finite()}).strict();
 const captureSchema=z.object({surface:z.enum(['uia','ax']),preState:observedState.nullable(),postState:observedState.nullable(),details:z.object({className:z.string().max(300),ancestors:z.array(z.object({role:z.string().max(80),name:z.string().max(300)}).strict()).max(5),supportedPatterns:z.array(z.string().max(120)).max(50),enabled:z.boolean(),bboxNorm:z.array(z.number().finite()).length(4),appVersion:z.string().max(120)}).strict(),env:z.object({os:z.string().max(300),dpi:z.number().positive().nullable(),resolution:z.array(z.number().int()).length(2),monitorCount:z.number().int().positive(),locale:z.string().max(80)}).strict()}).strict();
 const stepSchema = z.object({
   eventId:z.string().uuid(), event:z.enum(['click','doubleClick','rightClick','scroll','type','dragDrop','keypress']),
@@ -326,7 +326,7 @@ export async function groupRoute(req:IncomingMessage,res:ServerResponse,db:Db|un
       }
     }
     if(req.method==='POST' && url==='/v1/guide') {
-      const input=z.object({history:z.array(z.object({role:z.enum(['user','assistant']),content:z.string().max(4000)}).strict()).max(8).default([]),currentStepId:z.string().uuid().optional(),stream:z.boolean().default(false),recordingId:z.string().uuid().optional(),question:z.string().max(1000).default(''),afterSeq:z.number().int().min(0).default(0),visibleNames:z.array(z.string().max(300)).max(100).default([]),visibleElements:z.array(z.object({automationId:z.string().max(300),role:z.string().max(80),name:z.string().max(300),enabled:z.boolean(),selected:z.boolean().nullable(),checkedValue:z.boolean().nullable(),expanded:z.boolean().nullable(),boundsNorm:z.tuple([z.number().min(0).max(1),z.number().min(0).max(1),z.number().min(0).max(1),z.number().min(0).max(1)]).nullable().optional()}).strict()).max(100).default([]),activeProcess:z.string().max(120).default('')}).parse(await read());
+      const input=z.object({history:z.array(z.object({role:z.enum(['user','assistant']),content:z.string().max(4000)}).strict()).max(8).default([]),currentStepId:z.string().uuid().optional(),stream:z.boolean().default(false),recordingId:z.string().uuid().optional(),question:z.string().max(1000).default(''),afterSeq:z.number().int().min(0).default(0),visibleNames:z.array(z.string().max(300)).max(200).default([]),visibleElements:z.array(z.object({automationId:z.string().max(300),role:z.string().max(80),name:z.string().max(300),enabled:z.boolean(),selected:z.boolean().nullable(),checkedValue:z.boolean().nullable(),expanded:z.boolean().nullable(),boundsNorm:z.tuple([z.number().min(0).max(1),z.number().min(0).max(1),z.number().min(0).max(1),z.number().min(0).max(1)]).nullable().optional()}).strict()).max(200).default([]),activeProcess:z.string().max(120).default('')}).parse(await read());
       // Exam Lock: during graded work Lighthouse gives students no answers and no guidance at all.
       if(group.askEnabled===false&&member.role==='student')throw new Error('423:Exam Lock is on. Lighthouse is paused until your lab assistant turns it off.');
       const questionId=input.question.trim()?randomUUID():undefined;
@@ -415,6 +415,25 @@ export async function groupRoute(req:IncomingMessage,res:ServerResponse,db:Db|un
         }}});
       }
       send(200,{ok:true});return true;
+    }
+    if(req.method==='POST' && url==='/v1/vision/label-click') {
+      if(member.role!=='assistant')throw new Error('403:Only the lab assistant can label recorded clicks.');
+      const input=z.object({imageBase64:z.string().min(32).max(48000),process:z.string().max(120).default(''),windowTitle:z.string().max(300).default('')}).strict().parse(await read());
+      if(!process.env.LAB_AI_URL){send(200,{label:'',controlType:'Button'});return true;}
+      try{
+        const response=await fetch(`${process.env.LAB_AI_URL}/vision/label-click`,{
+          method:'POST',
+          headers:{'content-type':'application/json',authorization:`Bearer ${process.env.LAB_AI_TOKEN || ''}`},
+          body:JSON.stringify({imageBase64:input.imageBase64,process:input.process,windowTitle:redactText(input.windowTitle)}),
+          signal:AbortSignal.timeout(4500),
+        });
+        if(!response.ok){send(200,{label:'',controlType:'Button'});return true;}
+        const data=await response.json() as any;
+        send(200,{label:typeof data?.label==='string'?redactText(data.label).slice(0,80):'',controlType:typeof data?.controlType==='string'?data.controlType.slice(0,40):'Button'});
+      }catch{
+        send(200,{label:'',controlType:'Button'});
+      }
+      return true;
     }
     throw new Error('404:Endpoint not found.');
   } catch(error) {
