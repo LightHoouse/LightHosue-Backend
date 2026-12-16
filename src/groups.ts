@@ -50,7 +50,8 @@ const stepSchema = z.object({
   capture:captureSchema.optional(), enrichment:z.boolean().default(false),
   timestamp:z.number().finite(), direction:z.enum(['up','down']).optional(),
 }).strict().refine(s=>s.event!=='dragDrop'||!!s.motion,{message:'Drag requires relative start and end'}).refine(s=>s.event!=='scroll'||!!s.direction,{message:'Scroll requires direction'}).refine(s=>s.event!=='keypress'||!!s.key,{message:'Keypress requires key'});
-const stepDeltaSchema=z.object({eventId:z.string().uuid(),enrichment:z.literal(true),postState:observedState}).strict();
+const labelTargetSchema=z.object({name:z.string().trim().min(1).max(80),controlType:z.enum(['Button','MenuItem','TabItem','ListItem'])}).strict();
+const stepDeltaSchema=z.object({eventId:z.string().uuid(),enrichment:z.literal(true),postState:observedState.optional(),target:labelTargetSchema.optional()}).strict().refine(d=>d.postState!==undefined||d.target!==undefined,{message:'Enrichment requires postState or target'});
 const recordingUploadSchema=z.union([stepDeltaSchema,stepSchema]);
 const batchUploadSchema=z.object({steps:z.array(stepSchema).min(1).max(20)}).strict();
 const hash = (s:string) => createHash('sha256').update(s).digest('hex');
@@ -93,14 +94,21 @@ function summarizeStepForAI(s:any){
   for(const el of (postEls.length?postEls:preEls)){
     if((el?.checkedValue===true||el?.selected===true)&&typeof el?.name==='string'&&el.name.trim()&&el.name.trim().length<=80)activeSet.add(el.name.trim());
   }
-  const preActive=new Set(preEls.filter(el=>(el?.checkedValue===true||el?.selected===true)&&typeof el?.name==='string').map(el=>el.name.trim()));
   const changes:string[]=[];
-  for(const name of activeSet){if(!preActive.has(name)&&changes.length<6)changes.push(`activated: ${name}`);}
-  const preNames=new Set((Array.isArray(pre?.visibleNames)?pre.visibleNames:[]).filter((n:unknown)=>typeof n==='string'));
-  const postNames=(Array.isArray(post?.visibleNames)?post.visibleNames:[]).filter((n:unknown)=>typeof n==='string');
-  for(const name of postNames){
-    const clean=name.trim();
-    if(clean&&clean.length<=100&&!preNames.has(name)&&changes.length<12)changes.push(`appeared: ${clean}`);
+  if(preEls.length&&postEls.length){
+    const preActive=new Set(preEls.filter(el=>(el?.checkedValue===true||el?.selected===true)&&typeof el?.name==='string').map(el=>el.name.trim()));
+    for(const name of activeSet){if(!preActive.has(name)&&changes.length<6)changes.push(`activated: ${name}`);}
+    const preNames=new Set((Array.isArray(pre?.visibleNames)?pre.visibleNames:[]).filter((n:unknown)=>typeof n==='string'));
+    const interactive=new Set(['Button','ToggleButton','MenuItem','RadioButton','TabItem','CheckBox','SplitButton']);
+    const seen=new Set<string>();
+    const orderedNames=[
+      ...postEls.filter(el=>interactive.has(String(el?.role||''))&&typeof el?.name==='string').map(el=>el.name as string),
+      ...(Array.isArray(post?.visibleNames)?post.visibleNames:[]).filter((n:unknown)=>typeof n==='string'),
+    ];
+    for(const name of orderedNames){
+      const clean=name.trim();
+      if(clean&&clean.length<=100&&!preNames.has(name)&&!seen.has(clean)&&changes.length<12){seen.add(clean);changes.push(`appeared: ${clean}`);}
+    }
   }
   const point=Array.isArray(s.pointNorm)&&s.pointNorm.length===2?`pointer at ${Math.round(s.pointNorm[0]*100)}%,${Math.round(s.pointNorm[1]*100)}%`:'';
   return {stepId:s.stepId,seq:s.seq,event:s.event,target:s.target,process:s.window.process,windowTitle:typeof s.window.title==='string'?s.window.title.slice(0,300):'',key:s.key||null,modifiers:s.modifiers||[],activeTools:[...activeSet].slice(0,8),stateChanges:changes.slice(0,12),motionSummary:[describeMotion(s.motion),point].filter(Boolean).join('; ')};
@@ -275,13 +283,26 @@ export async function groupRoute(req:IncomingMessage,res:ServerResponse,db:Db|un
         const entries=(batch?batchUploadSchema.parse(body).steps:[recordingUploadSchema.parse(body)]).map(entry=>redactDeep(entry));
         const saved:{stepId:string;status:number}[]=[];
         const publishedSteps:any[]=[];
-        const publishedEnrichments:{eventId:string;postState:any}[]=[];
+        const publishedEnrichments:{eventId:string;postState?:any;target?:any}[]=[];
         let latestSeq=Number(recording.nextSeq??0);
         for(const input of entries){
-          if('postState' in input){
-            const applied=await steps.findOneAndUpdate({recordingId:match[1],eventId:input.eventId},{$set:{'capture.postState':input.postState,'contract.context.postState':{...input.postState,urlPattern:null,expectedElements:[]}}},{projection:{stepId:1}});
+          if(!('window' in input)){
+            const update:Record<string,unknown>={};
+            if(input.postState){
+              update['capture.postState']=input.postState;
+              update['contract.context.postState']={...input.postState,urlPattern:null,expectedElements:[]};
+            }
+            if(input.target){
+              // Clear coarse container automationId (e.g. __document__) when vision identifies an inner control.
+              const cleanTarget={automationId:'',name:input.target.name,controlType:input.target.controlType};
+              update.target=cleanTarget;
+              update['contract.target.element.automationId']=null;
+              update['contract.target.element.name']=cleanTarget.name;
+              update['contract.target.element.role']=cleanTarget.controlType;
+            }
+            const applied=await steps.findOneAndUpdate({recordingId:match[1],eventId:input.eventId},{$set:update},{projection:{stepId:1}});
             if(!applied)throw new Error('409:Initial step not received yet.');
-            publishedEnrichments.push({eventId:input.eventId,postState:input.postState});
+            publishedEnrichments.push({eventId:input.eventId,...(input.postState?{postState:input.postState}:{}),...(update.target?{target:update.target}:{})});
             saved.push({stepId:applied.stepId,status:200});continue;
           }
           if(recording.process!=='*' && input.window.process!==recording.process) throw new Error('400:Window does not match recording.');
@@ -307,7 +328,7 @@ export async function groupRoute(req:IncomingMessage,res:ServerResponse,db:Db|un
         }
         if(group.askEnabled!==false){
           for(const s of publishedSteps)emit(`lab/${group.groupId}/steps`,{kind:'step',step:s});
-          for(const e of publishedEnrichments)emit(`lab/${group.groupId}/steps`,{kind:'enrichment',recordingId:match[1],eventId:e.eventId,postState:compactState(e.postState)});
+          for(const e of publishedEnrichments)emit(`lab/${group.groupId}/steps`,{kind:'enrichment',recordingId:match[1],eventId:e.eventId,...(e.postState?{postState:compactState(e.postState)}:{}),...(e.target?{target:e.target}:{})});
         }
         if(publishedSteps.length)await emitState();
         if(batch)send(200,{steps:saved.map(({stepId})=>({stepId}))});
@@ -425,12 +446,13 @@ export async function groupRoute(req:IncomingMessage,res:ServerResponse,db:Db|un
           method:'POST',
           headers:{'content-type':'application/json',authorization:`Bearer ${process.env.LAB_AI_TOKEN || ''}`},
           body:JSON.stringify({imageBase64:input.imageBase64,process:input.process,windowTitle:redactText(input.windowTitle)}),
-          signal:AbortSignal.timeout(4500),
+          signal:AbortSignal.timeout(6000),
         });
-        if(!response.ok){send(200,{label:'',controlType:'Button'});return true;}
+        if(!response.ok){console.warn(JSON.stringify({level:'warn',message:'vision_label_failed',status:response.status}));send(200,{label:'',controlType:'Button'});return true;}
         const data=await response.json() as any;
         send(200,{label:typeof data?.label==='string'?redactText(data.label).slice(0,80):'',controlType:typeof data?.controlType==='string'?data.controlType.slice(0,40):'Button'});
-      }catch{
+      }catch(error){
+        console.warn(JSON.stringify({level:'warn',message:'vision_label_failed',error:error instanceof Error?error.message:String(error)}));
         send(200,{label:'',controlType:'Button'});
       }
       return true;
