@@ -8,13 +8,21 @@ import { randomUUID } from 'node:crypto';
 
 test('real Mongo group ownership, recording, guidance isolation and closure',async()=>{
  const mongo=process.env.TEST_MONGODB_URI?undefined:await MongoMemoryServer.create();const client=new MongoClient(process.env.TEST_MONGODB_URI || mongo!.getUri());await client.connect();const db=client.db('lighthouse_test_'+randomUUID().replaceAll('-',''));await groupIndexes(db);
- const server=createServer(async(req,res)=>{await groupRoute(req,res,db,async()=>{let s='';for await(const chunk of req)s+=chunk;return JSON.parse(s||'{}');});});
+ const published:{topic:string;payload:any;retain:boolean}[]=[];
+ const prevSecret=process.env.MQTT_JWT_SECRET,prevPub=process.env.MQTT_PUBLIC_URL;
+ process.env.MQTT_JWT_SECRET='test-mqtt-jwt-secret-at-least-32-chars';
+ process.env.MQTT_PUBLIC_URL='mqtts://emqx.example.test:8883';
+ const server=createServer(async(req,res)=>{await groupRoute(req,res,db,async()=>{let s='';for await(const chunk of req)s+=chunk;return JSON.parse(s||'{}');},(topic,payload,retain=false)=>{published.push({topic,payload,retain});});});
  await new Promise<void>(r=>server.listen(0,'127.0.0.1',r));const address=server.address();assert.ok(address&&typeof address!=='string');const base=`http://127.0.0.1:${address.port}`;
  async function call(route:string,body?:unknown,token?:string){const r=await fetch(base+route,{method:body===undefined?'GET':'POST',headers:{'content-type':'application/json',...(token?{authorization:`Bearer ${token}`}:{})},body:body===undefined?undefined:JSON.stringify(body)});return {status:r.status,data:await r.json() as any};}
  try {
-  const a=await call('/v1/groups',{name:'Assistant',groupName:'A'});assert.equal(a.status,201);
+  const a=await call('/v1/groups',{name:'Assistant',groupName:'A'});assert.equal(a.status,201);assert.equal(a.data.mqtt,undefined);
   const device={deviceId:randomUUID(),localIps:['192.168.1.12']};
   let s=await call('/v1/join',{name:'Student',code:a.data.group.code,device});assert.equal(s.data.role,'student');
+  assert.equal(s.data.mqtt.url,'mqtts://emqx.example.test:8883');
+  assert.equal(s.data.mqtt.topics.steps,`lab/${a.data.group.groupId}/steps`);
+  assert.equal((await call('/v1/mqtt',undefined,s.data.token)).data.mqtt.username,s.data.memberId);
+  assert.equal((await call('/v1/mqtt',undefined,a.data.token)).data.mqtt,null);
   const b=await call('/v1/groups',{name:'Other',groupName:'B'});
   assert.equal((await call('/v1/group')).status,401);
   assert.equal((await call('/v1/recordings',{name:'Bad',process:'fixture'},s.data.token)).status,403);
@@ -90,9 +98,16 @@ test('real Mongo group ownership, recording, guidance isolation and closure',asy
   }finally{releaseStream();if(previousAI===undefined)delete process.env.LAB_AI_URL;else process.env.LAB_AI_URL=previousAI;await new Promise<void>(resolve=>ai.close(()=>resolve()));}
   assert.equal((await call('/v1/group/settings',{askEnabled:false},s.data.token)).status,403);
   await call('/v1/group/settings',{askEnabled:false},a.data.token);
-  // Exam Lock blocks questions and step-by-step guidance alike.
+  // Exam Lock blocks questions, step-by-step guidance, and student step downloads alike.
   assert.equal((await call('/v1/guide',{question:'Simpan'},s.data.token)).status,423);
   assert.equal((await call('/v1/guide',{question:''},s.data.token)).status,423);
+  assert.equal((await call(route+'?compact=1',undefined,s.data.token)).status,423);
+  assert.equal((await call(route+'?compact=1',undefined,a.data.token)).status,200);
+  const lockState=published.filter(e=>e.topic===`lab/${a.data.group.groupId}/state`).at(-1);
+  assert.equal(lockState?.retain,true);assert.equal(lockState?.payload.askEnabled,false);
+  const beforeLockSteps=published.filter(e=>e.topic===`lab/${a.data.group.groupId}/steps`).length;
+  assert.equal((await call(route,{...step,eventId:randomUUID()},a.data.token)).status,201);
+  assert.equal(published.filter(e=>e.topic===`lab/${a.data.group.groupId}/steps`).length,beforeLockSteps);
    await call('/v1/group/settings',{askEnabled:true},a.data.token);
    assert.equal((await call('/v1/guide',{recordingId:r.data.recordingId,question:'Unrelated'},s.data.token)).status,404);
    const numericShortcut={...step,eventId:randomUUID(),event:'keypress',key:'1',button:'left',modifiers:['Meta']};
@@ -103,12 +118,18 @@ test('real Mongo group ownership, recording, guidance isolation and closure',asy
   assert.equal((await call(route,{...step,enrichment:false},a.data.token)).status,200);
    const enrichment={...capture,postState:state};
    assert.equal((await call(route,{...step,enrichment:true,capture:enrichment},a.data.token)).status,200);
-    const stored=await call(route,undefined,a.data.token);assert.equal(stored.data.steps.length,2);assert.deepEqual(stored.data.steps[0].capture.postState,state);
+    const stored=await call(route,undefined,a.data.token);assert.equal(stored.data.steps.length,3);assert.deepEqual(stored.data.steps[0].capture.postState,state);
+    const delta=await call(route+'?compact=1&afterSeq=1',undefined,s.data.token);assert.deepEqual(delta.data.steps.map((x:any)=>x.seq),[2,3]);assert.equal(delta.data.steps[0].contract,undefined);
+    const stepEvents=published.filter(e=>e.topic===`lab/${a.data.group.groupId}/steps`);
+    assert.ok(stepEvents.some(e=>e.payload.kind==='step'&&e.payload.step.seq===1&&e.payload.step.contract===undefined));
+    assert.ok(stepEvents.some(e=>e.payload.kind==='enrichment'&&e.payload.eventId===step.eventId));
    assert.equal(stored.data.steps[0].contract.target.surface,'ax');
    assert.equal((await call(route,{...step,event:'type',enrichment:true,capture:enrichment},a.data.token)).status,409);
    assert.equal((await call(route,{...step,eventId:randomUUID(),enrichment:true,capture:enrichment},a.data.token)).status,409);
   assert.equal((await call('/v1/group/close',{},s.data.token)).status,403);
   await call('/v1/group/close',{},a.data.token);
+  const closedState=published.filter(e=>e.topic===`lab/${a.data.group.groupId}/state`).at(-1);
+  assert.equal(closedState?.retain,true);assert.equal(closedState?.payload.closed,true);
   assert.equal((await call('/v1/group',undefined,s.data.token)).status,410);
   assert.equal((await call('/v1/join',{name:'Late',code:a.data.group.code})).status,404);
   const bulk=await call('/v1/recordings',{name:'Bulk',process:'com.example.fixture'},b.data.token);
@@ -124,5 +145,5 @@ test('real Mongo group ownership, recording, guidance isolation and closure',asy
   assert.deepEqual(bulkRead.data.steps.map((row:any)=>row.seq),Array.from({length:120},(_,index)=>index+1));
   assert.equal(bulkRead.data.steps[5].window.url,'https://example.test');
   assert.deepEqual(bulkRead.data.steps[5].capture.postState,state);
- }finally{await new Promise<void>(r=>server.close(()=>r()));await db.dropDatabase();await client.close();await mongo?.stop();}
+ }finally{if(prevSecret===undefined)delete process.env.MQTT_JWT_SECRET;else process.env.MQTT_JWT_SECRET=prevSecret;if(prevPub===undefined)delete process.env.MQTT_PUBLIC_URL;else process.env.MQTT_PUBLIC_URL=prevPub;await new Promise<void>(r=>server.close(()=>r()));await db.dropDatabase();await client.close();await mongo?.stop();}
 });

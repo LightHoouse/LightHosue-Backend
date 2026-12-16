@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
+import { createHmac } from 'node:crypto';
 import { test } from 'node:test';
-import { authorized, redact, topicId } from './safety.js';
+import { allowedMqttUrl, authorized, redact, signMqttToken, topicId } from './safety.js';
 test('API fails closed and accepts only the configured bearer', () => {
  assert.equal(authorized(undefined, undefined), false);
  assert.equal(authorized('Bearer secret', 'secret'), true);
@@ -12,6 +13,24 @@ test('redaction removes typed contents while preserving sensitive marker', () =>
 test('MQTT topic wildcard and path injection rejected', () => {
  for(const value of ['+','#','../other','one/two','',{}]) assert.equal(topicId(value), false);
  assert.equal(topicId('student-1'), true);
+});
+test('MQTT URL allowlist and HS256 JWT ACL claims enforce scope', () => {
+ assert.equal(allowedMqttUrl('mqtt://broker.example.com:1883'), null);
+ assert.equal(allowedMqttUrl('mqtt://127.0.0.1:1883'), 'mqtt://127.0.0.1:1883');
+ assert.equal(allowedMqttUrl('mqtts://broker.example.com:8883'), 'mqtts://broker.example.com:8883');
+ const secret = 's'.repeat(32);
+ assert.throws(() => signMqttToken('g1', 'm1', 'too-short'));
+ assert.throws(() => signMqttToken('g1/#', 'm1', secret));
+ const grant = signMqttToken('group-1', 'member-1', secret, 120);
+ const [h, p, sig] = grant.token.split('.');
+ assert.equal(createHmac('sha256', secret).update(`${h}.${p}`).digest('base64url'), sig);
+ const payload = JSON.parse(Buffer.from(p, 'base64url').toString('utf8'));
+ assert.equal(payload.username, 'member-1');
+ assert.equal(payload.clientid, 'lh-m-member-1');
+ assert.ok(payload.acl.every((r: any) => r.permission === 'deny' || r.action === 'subscribe'));
+ assert.deepEqual(payload.acl.at(-1), { permission: 'deny', action: 'all', topic: '#' });
+ assert.ok(payload.acl.some((r: any) => r.topic === 'lab/group-1/m/member-1'));
+ assert.ok(!payload.acl.some((r: any) => r.topic.includes('other')));
 });
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';

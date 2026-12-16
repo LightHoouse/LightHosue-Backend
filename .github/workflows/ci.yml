@@ -63,9 +63,11 @@ jobs:
           DEPLOY_SSH_TARGET: ${{ vars.DEPLOY_SSH_TARGET }}
           MONGODB_URI: ${{ secrets.MONGODB_URI }}
           MQTT_URL: ${{ secrets.MQTT_URL }}
+          MQTT_PUBLIC_URL: ${{ vars.MQTT_PUBLIC_URL }}
           MQTT_USERNAME: ${{ secrets.MQTT_USERNAME }}
           MQTT_PASSWORD: ${{ secrets.MQTT_PASSWORD }}
           MQTT_CA_CERT: ${{ secrets.MQTT_CA_CERT }}
+          MQTT_JWT_SECRET: ${{ secrets.MQTT_JWT_SECRET }}
           API_TOKEN: ${{ secrets.API_TOKEN }}
           LAB_AI_URL: ${{ vars.LAB_AI_URL }}
           LAB_AI_TOKEN: ${{ secrets.LAB_AI_TOKEN }}

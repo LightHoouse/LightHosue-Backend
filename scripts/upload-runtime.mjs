@@ -2,6 +2,10 @@ import { spawnSync } from 'node:child_process';
 
 const keys = ['MONGODB_URI', 'MQTT_URL', 'MQTT_USERNAME', 'MQTT_PASSWORD', 'MQTT_CA_CERT', 'API_TOKEN', 'LAB_AI_URL', 'LAB_AI_TOKEN'];
 const config = Object.fromEntries(keys.map(key => [key, process.env[key] || '']));
+// Omit new optional keys when empty so deploys stay compatible until receive-runtime.py is updated on the VPS.
+for (const key of ['MQTT_PUBLIC_URL', 'MQTT_JWT_SECRET']) {
+  if (process.env[key]) config[key] = process.env[key];
+}
 for (const key of keys.filter(key => !['MQTT_CA_CERT', 'LAB_AI_URL', 'LAB_AI_TOKEN'].includes(key))) {
   if (!config[key]) throw new Error(`Missing GitHub secret: ${key}`);
 }
