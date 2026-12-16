@@ -119,10 +119,15 @@ test('real Mongo group ownership, recording, guidance isolation and closure',asy
    const enrichment={...capture,postState:state};
    assert.equal((await call(route,{...step,enrichment:true,capture:enrichment},a.data.token)).status,200);
     const stored=await call(route,undefined,a.data.token);assert.equal(stored.data.steps.length,3);assert.deepEqual(stored.data.steps[0].capture.postState,state);
+    assert.equal((await call(route,{eventId:step.eventId,enrichment:true},a.data.token)).status,400);
+    assert.equal((await call(route,{eventId:step.eventId,enrichment:true,target:{name:'Polygon',controlType:'MenuItem'}},a.data.token)).status,200);
+    const relabeled=await call(route+'?compact=1',undefined,s.data.token);
+    assert.deepEqual(relabeled.data.steps[0].target,{automationId:'',name:'Polygon',controlType:'MenuItem'});
     const delta=await call(route+'?compact=1&afterSeq=1',undefined,s.data.token);assert.deepEqual(delta.data.steps.map((x:any)=>x.seq),[2,3]);assert.equal(delta.data.steps[0].contract,undefined);
     const stepEvents=published.filter(e=>e.topic===`lab/${a.data.group.groupId}/steps`);
     assert.ok(stepEvents.some(e=>e.payload.kind==='step'&&e.payload.step.seq===1&&e.payload.step.contract===undefined));
-    assert.ok(stepEvents.some(e=>e.payload.kind==='enrichment'&&e.payload.eventId===step.eventId));
+    assert.ok(stepEvents.some(e=>e.payload.kind==='enrichment'&&e.payload.eventId===step.eventId&&e.payload.postState));
+    assert.ok(stepEvents.some(e=>e.payload.kind==='enrichment'&&e.payload.eventId===step.eventId&&e.payload.target?.name==='Polygon'));
    assert.equal(stored.data.steps[0].contract.target.surface,'ax');
    assert.equal((await call(route,{...step,event:'type',enrichment:true,capture:enrichment},a.data.token)).status,409);
    assert.equal((await call(route,{...step,eventId:randomUUID(),enrichment:true,capture:enrichment},a.data.token)).status,409);
