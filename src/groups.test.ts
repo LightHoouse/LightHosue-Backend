@@ -28,7 +28,7 @@ test('real Mongo group ownership, recording, guidance isolation and closure',asy
   assert.equal((await call('/v1/recordings',{name:'Bad',process:'fixture'},s.data.token)).status,403);
    const r=await call('/v1/recordings',{name:'Lesson',process:'com.example.fixture'},a.data.token);assert.equal(r.status,201);
    const slider={automationId:'',role:'Slider',name:'Hue',enabled:true,selected:null,checkedValue:null,expanded:null,boundsNorm:[.5,.6,.1,.02]};
-   const state={windowTitle:'Fixture',visibleNames:[],elements:[slider,{...slider,name:'Other'}],observedAt:Date.now()};
+   const state={windowTitle:'Fixture',visibleNames:[],elements:[slider,{...slider,name:'Other'},{...slider,role:'Button',name:'Shape tools'}],observedAt:Date.now()};
    const capture={surface:'ax',preState:state,postState:null,details:{className:'Button',ancestors:[],supportedPatterns:[],enabled:true,bboxNorm:[0,0,1,1],appVersion:''},env:{os:'macOS',dpi:2,resolution:[1920,1080],monitorCount:1,locale:'en-US'}};
    const step={eventId:randomUUID(),event:'click',target:{automationId:'save',name:'Simpan',controlType:'Button'},window:{process:'com.example.fixture',title:'Fixture'},timestamp:Date.now(),capture};
   const route=`/v1/recordings/${r.data.recordingId}/steps`;
@@ -40,6 +40,7 @@ test('real Mongo group ownership, recording, guidance isolation and closure',asy
     const controls=compact.data.steps[0].capture.preState.elements;
     assert.deepEqual(controls[0].boundsNorm,slider.boundsNorm);
     assert.equal(controls[1].boundsNorm,undefined);
+    assert.deepEqual(controls[2].boundsNorm,slider.boundsNorm);
     const recorded=await call(route,undefined,a.data.token);assert.equal(recorded.data.steps[0].contract.target.surface,'ax');
   assert.equal((await call(route,{...step,eventId:randomUUID(),typedText:'secret'},a.data.token)).status,400);
   assert.equal((await call(route,undefined,b.data.token)).status,404);
