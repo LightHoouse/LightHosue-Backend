@@ -8,7 +8,10 @@ import { redactDeep, redactText } from './redact.js';
 import { allowedMqttUrl, signMqttToken, topicId } from './safety.js';
 
 export type GroupPublisher = (topic: string, payload: unknown, retain?: boolean) => void;
-const compactState=(st:any)=>st?{...st,elements:Array.isArray(st.elements)?st.elements.map((e:any)=>({automationId:e.automationId,role:e.role,name:e.name,enabled:e.enabled,selected:e.selected,checkedValue:e.checkedValue,expanded:e.expanded})):[]}:null;
+const compactState=(st:any)=>st?{...st,elements:Array.isArray(st.elements)?st.elements.map((e:any)=>({automationId:e.automationId,role:e.role,name:e.name,enabled:e.enabled,selected:e.selected,checkedValue:e.checkedValue,expanded:e.expanded,
+  // Retain the Figma picker anchor when sending compact steps to students.
+  ...(e.role==='Slider' && e.name==='Hue' && e.boundsNorm ? {boundsNorm:e.boundsNorm} : {})
+})):[]}:null;
 function compactStep(row:any){
   const {contract:_contract,_id:_id,...rest}=row;
   return rest.capture?{...rest,capture:{...rest.capture,preState:compactState(rest.capture.preState),postState:compactState(rest.capture.postState)}}:rest;
