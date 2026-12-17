@@ -13,6 +13,8 @@ const rules: [RegExp, string][] = [
 ];
 
 export function redactText(value: string): string {
+  // Only complete design labels qualify. A bare #123456 may be a private code.
+  if (/^(?:(?:Fill(?: teks| [A-Z])?|Tambah Fill wadah|Hex|Stroke) \u2192 #|Solid color hex: #?)[0-9a-f]{6}$/i.test(value)) return value;
   let text = value;
   for (const [pattern, replacement] of rules) text = text.replace(pattern, replacement);
   return text;
